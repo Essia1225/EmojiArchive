@@ -146,6 +146,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                         }
                         if resp.drag_started() {
                             state.category_drag = Some(category.id);
+                            // 记住按下点相对行中心的偏移，拖动时行跟着抓取点走（不跳动）
+                            state.category_grab_offset = ui
+                                .ctx()
+                                .pointer_interact_pos()
+                                .map(|p| p.y - resp.rect.center().y)
+                                .unwrap_or(0.0);
                         }
                         resp.context_menu(|ui| {
                             ui.style_mut()
@@ -186,15 +192,34 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                     });
                     if drag_id.is_some() {
                         if let Some(pos) = ui.ctx().pointer_interact_pos() {
-                            // 指针落在哪一行的上半 → 插到该行之前；否则往后找，找不到就插到末尾
-                            let mut target = laid.len();
-                            for (i, (_, rect, _)) in laid.iter().enumerate() {
-                                if pos.y < rect.center().y {
-                                    target = i;
-                                    break;
+                            // 判定用「半行」阈值：指针越过相邻行中心与本行中心的中点就换位。
+                            // 之前是整行（要跨过相邻行中心）才动，视觉上被拖框已经盖住
+                            // 上一行一半了、行还没让位，而且上下手感不一致。
+                            if let Some(f) = from {
+                                let half_step = step * 0.5;
+                                // 被拖行当前的中心（跟随抓取点），判定以它为准
+                                let drag_center = pos.y - state.category_grab_offset;
+                                let mut target = f;
+                                // 往上：越过上方相邻行的中心再上半行
+                                while target > 0 {
+                                    let prev_center = laid[target - 1].1.center().y;
+                                    if drag_center < prev_center + half_step {
+                                        target -= 1;
+                                    } else {
+                                        break;
+                                    }
                                 }
+                                // 往下：越过下方相邻行的中心再下半行
+                                while target + 1 < laid.len() {
+                                    let next_center = laid[target + 1].1.center().y;
+                                    if drag_center > next_center - half_step {
+                                        target += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                state.category_drop_index = Some(target);
                             }
-                            state.category_drop_index = Some(target);
                         }
                     }
                     let target = state.category_drop_index;
@@ -230,6 +255,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                         }
                         let offset = state.category_offsets.get(&category.id).copied().unwrap_or(0.0);
                         let draw_rect = rect.translate(egui::vec2(0.0, offset));
+                        // 悬停高亮：按「绘制后的位置」判断指针（拖动排序时不亮，避免干扰）
+                        let hover_pos = ui.ctx().pointer_hover_pos();
+                        let hovered = state.category_drag.is_none()
+                            && hover_pos
+                                .map(|pos| draw_rect.contains(pos))
+                                .unwrap_or(false);
                         theme::paint_list_item(
                             ui,
                             draw_rect,
@@ -237,8 +268,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                             Some(category.count),
                             state.selected == BrowseKey::Category(category.id),
                             dragging,
-                            false,
-                            false,
+                            hovered,
+                            dragging && hovered,
                             p,
                         );
                         // 拖放命中区：只登记当前真正可见的部分，避免命中滚出可视区的分类
@@ -257,7 +288,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                         {
                             let category = &categories[*idx];
                             let draw_rect = egui::Rect::from_center_size(
-                                egui::pos2(rect.center().x, pos.y),
+                                egui::pos2(
+                                    rect.center().x,
+                                    pos.y - state.category_grab_offset,
+                                ),
                                 rect.size(),
                             );
                             let painter = ui.painter();
@@ -299,20 +333,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                     // ---- 5) 松手：提交新顺序（用全局按键判断，拖到窗口外也能收到）----
                     if let Some(drag_id) = drag_id {
                         if !ui.ctx().input(|i| i.pointer.primary_down()) {
-                            if let Some(target) = state.category_drop_index {
+                            if let (Some(target), Some(from)) = (state.category_drop_index, from) {
                                 let mut order: Vec<i64> =
                                     categories.iter().map(|c| c.id).collect();
-                                if let Some(from) = order.iter().position(|id| *id == drag_id) {
+                                if from < order.len() {
                                     order.remove(from);
-                                    let insert_at =
-                                        if target > from { target - 1 } else { target };
-                                    let insert_at = insert_at.min(order.len());
+                                    // target 已经是「移除后」的最终位置索引（见上面的判定）
+                                    let insert_at = target.min(order.len());
                                     order.insert(insert_at, drag_id);
                                     reorder_request = Some(order);
                                 }
                             }
                             state.category_drag = None;
                             state.category_drop_index = None;
+                            state.category_grab_offset = 0.0;
                         }
                     }
                 });

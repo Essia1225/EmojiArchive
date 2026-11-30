@@ -11,6 +11,7 @@
 
 #![cfg(windows)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{HSTRING, PCWSTR};
@@ -27,7 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow,
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IsWindowVisible, LoadIconW,
     PostMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    MF_STRING, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP,
     WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
@@ -42,6 +44,11 @@ const SUBCLASS_ID: usize = 0xEAA2;
 /// 托盘菜单项 id
 const MENU_TOGGLE: usize = 1;
 const MENU_QUIT: usize = 2;
+/// WM_CLOSE（点标题栏 X / Alt+F4）
+const WM_CLOSE: u32 = 0x0010;
+
+/// 点关闭时是否收进托盘（由 App 每帧同步；为 false 时 WM_CLOSE 走系统默认，真退出）
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 
 /// 主循环要执行的动作
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,7 +192,10 @@ fn show_menu(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
             menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            // TPM_RETURNCMD：让返回值是选中的菜单项 id。
+            // 不加它时返回值只是 BOOL（成功=1），会被误当成 MENU_TOGGLE，
+            // 表现为「点退出也变成显示/隐藏」。
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
             point.x,
             point.y,
             None,
@@ -216,6 +226,14 @@ unsafe extern "system" fn tray_proc(
             WM_RBUTTONUP => show_menu(hwnd),
             _ => {}
         },
+        WM_CLOSE => {
+            // 在窗口过程里直接吞掉 WM_CLOSE：只隐藏窗口、不进入 winit 的关闭流程。
+            // 之前用 close_requested + CancelClose 拦截，第二次点 X 会失效。
+            if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
+            }
+        }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
                 // 立刻切换显示/隐藏（原生调用，不排队）
@@ -225,6 +243,11 @@ unsafe extern "system" fn tray_proc(
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// App 每帧同步：点关闭时是否收进托盘。
+pub fn set_close_to_tray(enabled: bool) {
+    CLOSE_TO_TRAY.store(enabled, Ordering::Relaxed);
 }
 
 /// 安装结果：托盘图标是否加上、全局快捷键是否注册成功。

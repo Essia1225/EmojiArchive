@@ -773,6 +773,36 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 // 原生拖出（默认未启用）在这里接管拖拽。
             }
 
+            // 拖动松手统一兜底：不依赖被拖卡片的 `resp.drag_stopped()`。
+            // 拖动过程中用滚轮把源卡片滚出可视区后，虚拟滚动不再布局它，
+            // drag_stopped 就不会触发 → 表现「滚到别处再松手，移动失败」。
+            // 这里用全局按键状态判定，按松手时的指针位置决定动作。
+            if drag.is_some() || sort_drag.is_some() {
+                let still_down = ui.ctx().input(|i| i.pointer.primary_down());
+                if !still_down {
+                    if let Some(dragged) = drag.take() {
+                        if let Some(target) =
+                            pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
+                        {
+                            action.drop_move = Some((dragged.id, target));
+                        } else if pointer.is_some() {
+                            action.copy = Some((dragged.id, dragged.path));
+                        }
+                    }
+                    if let Some(id) = sort_drag.take() {
+                        grid.sort_positions.clear();
+                        if let Some(target) =
+                            pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
+                        {
+                            action.drop_move = Some((id, target));
+                        } else if let Some(pos) = pointer {
+                            action.reorder =
+                                Some((id, insertion_index(&cell_layout, pos, emojis.len())));
+                        }
+                    }
+                }
+            }
+
             // 批量框选：绘制选框
             if batch_mode {
                 if let Some(rect) = *box_rect {

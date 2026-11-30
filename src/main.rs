@@ -114,6 +114,8 @@ pub struct AppState {
     pub scroll_speed: f32,
     /// 正在被拖动的分类 id（侧栏拖动排序）
     pub category_drag: Option<i64>,
+    /// 按下时指针相对该行中心的偏移（拖动时保持这个抓取点，行不会跳动）
+    pub category_grab_offset: f32,
     /// 拖动分类时的目标插入位置（0..=分类数）
     pub category_drop_index: Option<usize>,
     /// 分类行拖动排序时的动画偏移（id -> 当前 y 偏移），用于其他行平滑让位
@@ -200,6 +202,7 @@ impl Default for AppState {
             uncategorized_count: 0,
             scroll_speed: 1.6,
             category_drag: None,
+            category_grab_offset: 0.0,
             category_drop_index: None,
             category_offsets: std::collections::HashMap::new(),
             sidebar_ratio: 0.2,
@@ -219,7 +222,70 @@ impl Default for AppState {
     }
 }
 
+/// 单实例：已有显示中的实例子存在时，激活它并返回 false（当前进程应直接退出）。
+#[cfg(windows)]
+fn already_running_and_activated() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+
+    unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Option<HWND>);
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+        if title == "Emoji Archive" {
+            *out = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    // 按 exe 所在目录区分：同一个便携目录只允许一个实例；不同数据目录（如开发版和便携版）可以并存
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    };
+    let name = format!("Local\\EmojiArchiveSingleInstance-{hash:x}\0");
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(None, true, PCWSTR(wide.as_ptr())) };
+    if handle.is_err() {
+        return false;
+    }
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if !exists {
+        return false;
+    }
+    // 找到已有窗口并激活（可能被收在托盘里，先显示再前置）
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(Some(find_cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    if let Some(hwnd) = found {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    true
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if already_running_and_activated() {
+        return Ok(());
+    }
     // 原生拖出（DoDragDrop）需要 OLE：必须在创建窗口前、主线程上初始化一次。
     // 已初始化会返回 S_FALSE，不影响。
     if let Err(err) = core::drag_out::init_ole() {
@@ -373,6 +439,10 @@ pub struct App {
     /// 还没给窗口定过初始位置：第一次启动（或换数据目录后）把窗口放到屏幕正中一次。
     /// 之后窗口位置由 eframe 持久化（persist_window 默认开启），跟随用户拖动。
     pub pending_center: bool,
+    /// 读到的窗口几何是坏值（0 尺寸 / 屏外坐标）：首帧要用默认尺寸 + 居中修正
+    pub fix_window_size: bool,
+    /// 启动时读到的正常窗口几何字符串：隐藏到托盘退出时用它覆盖，避免存成 (0,0)
+    pub saved_window_geometry: Option<String>,
     /// 已经应用到 egui 的样式参数（主题下标, 圆角, 字号）。
     /// 每帧开头比对，变了就立刻重设 Style，避免「一部分面板已按新配色画、一部分还是旧的」。
     pub applied_style: Option<(usize, f32, f32)>,
@@ -390,6 +460,39 @@ pub struct App {
     pub hwnd: Option<isize>,
     /// 用户从托盘菜单点了「退出」：下次关闭请求要真正退出，而不是收进托盘
     pub quit_requested: bool,
+}
+
+/// 判断 eframe 保存的窗口几何是不是坏值：
+/// 隐藏到托盘时可能保存成 (0,0) 尺寸、位置 (-32000,-32000)（最小化坐标）。
+fn geometry_looks_broken(raw: &str) -> bool {
+    let mut inner_w = 0.0f64;
+    let mut inner_h = 0.0f64;
+    let mut pos_x = 0.0f64;
+    // 找 `inner_size_points:(x:` 和 `y:`，以及 `outer_position_pixels:Some((x:`
+    if let Some(idx) = raw.find("inner_size_points:(x:") {
+        let rest = &raw[idx + "inner_size_points:(x:".len()..];
+        inner_w = rest
+            .split(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == '-'))
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        if let Some(yidx) = rest.find("y:") {
+            inner_h = rest[yidx + 2..]
+                .split(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == '-'))
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+        }
+    }
+    if let Some(idx) = raw.find("outer_position_pixels:Some((x:") {
+        let rest = &raw[idx + "outer_position_pixels:Some((x:".len()..];
+        pos_x = rest
+            .split(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == '-'))
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+    }
+    inner_w < 200.0 || inner_h < 200.0 || pos_x <= -30000.0
 }
 
 /// 从 eframe 的 Frame 取主窗口 HWND（托盘/热键要用）。
@@ -504,16 +607,29 @@ impl App {
         // 窗口位置/尺寸靠 eframe 的 persistence（storage 里的 "window" 键）保存。
         // 没有这个键 = 第一次启动（或持久化文件被删）→ 把窗口摆到屏幕正中一次；
         // 有的话 eframe 自己会还原上次的位置，不要插手。
-        let pending_center = cc
-            .storage
-            .map(|storage| storage.get_string("window").is_none())
+        //
+        // 例外：窗口被 SW_HIDE 收进托盘时，eframe 会保存出 (0,0) / (-32000,-32000) 这种
+        // 坏几何，下次启动就是个极小的窗口（用户反馈「默认打开窗口过小」）。
+        // 这里检测坏几何并忽略，用默认尺寸 + 居中修正。
+        let window_raw = cc.storage.and_then(|storage| storage.get_string("window"));
+        let geometry_broken = window_raw
+            .as_deref()
+            .map(geometry_looks_broken)
             .unwrap_or(false);
+        let pending_center = window_raw.is_none() || geometry_broken;
+        let saved_window_geometry = if geometry_broken {
+            None
+        } else {
+            window_raw
+        };
 
         let mut app = Self {
             state,
             conn,
             snap_installed: false,
             pending_center,
+            fix_window_size: geometry_broken,
+            saved_window_geometry,
             applied_style: Some((saved_ui.palette, saved_ui.radius, saved_ui.font_size)),
             saved_ui,
             ui_dirty_since: None,
@@ -1321,8 +1437,15 @@ fn apply_opacity(_frame: &eframe::Frame, _opacity: f32) {}
 impl eframe::App for App {
     /// 退出/自动保存时把还没落盘的界面设置立刻写掉，
     /// 避免「拖完滑块马上关窗口」丢掉最后一次改动。
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.flush_ui_settings();
+        // 隐藏到托盘时 eframe 会把窗口几何存成 (0,0)/(-32000,-32000)，下次启动就变成
+        // 一个极小的窗口。这里用启动时读到的正常几何覆盖回去。
+        if self.state.window_hidden {
+            if let Some(good) = &self.saved_window_geometry {
+                storage.set_string("window", good.clone());
+            }
+        }
     }
 
     /// 不持久化 egui memory：否则上次滚到底的网格滚动位置、对话框位置会被恢复，
@@ -1365,6 +1488,14 @@ impl eframe::App for App {
         // 第一次启动：把窗口摆到屏幕正中（只做一次，之后跟随用户拖动的位置）。
         // 首帧窗口几何信息可能还没到，取不到就下一帧再试。
         if self.pending_center {
+            // 几何被记成坏值（窗口过小/屏外）时，先恢复默认尺寸，再居中一次
+            if self.fix_window_size {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    egui::vec2(1100.0, 720.0),
+                ));
+                self.fix_window_size = false;
+                ui.ctx().request_repaint();
+            }
             if let Some(cmd) = egui::ViewportCommand::center_on_screen(ui.ctx()) {
                 ui.ctx().send_viewport_cmd(cmd);
                 self.pending_center = false;
@@ -1412,6 +1543,13 @@ impl eframe::App for App {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.state.window_hidden = true;
+            } else {
+                // 真正退出：设置窗口是常驻 viewport，不一起关掉的话事件循环会被它挂住、
+                // 进程退不干净。
+                ui.ctx().send_viewport_cmd_to(
+                    crate::ui::settings::viewport_id(),
+                    egui::ViewportCommand::Close,
+                );
             }
         }
 
@@ -1432,11 +1570,26 @@ impl eframe::App for App {
                 match action {
                     TrayAction::Quit => {
                         self.quit_requested = true;
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        // 先把界面设置落盘、移除托盘图标（process::exit 不会跑 Drop/on_exit）
+                        self.flush_ui_settings();
+                        #[cfg(windows)]
+                        if let Some(hwnd) = self.hwnd {
+                            crate::core::tray::remove(windows::Win32::Foundation::HWND(hwnd as _));
+                        }
+                        // 设置窗口是常驻 viewport，只发 Close 主窗口时事件循环可能被子视口挂着、
+                        // 进程不退出（用户反馈「托盘退出不会结束进程」）。这里直接退出进程兜底，
+                        // 数据已 flush、托盘图标已移除。
+                        std::process::exit(0);
                     }
                 }
             }
         }
+
+        // 同步「点关闭是否收进托盘」：托盘/快捷键可用时才拦截 WM_CLOSE
+        #[cfg(windows)]
+        crate::core::tray::set_close_to_tray(
+            self.state.minimize_to_tray && (self.tray_ok || self.hotkey_ok),
+        );
 
         // Ctrl+Z：撤销最近一次分类归属变更（输入框有焦点时让输入框自己处理）
         let typing = ui.ctx().memory(|m| m.focused().is_some());
