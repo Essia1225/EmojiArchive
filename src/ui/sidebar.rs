@@ -19,6 +19,8 @@ pub enum DropTarget {
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
     let p = theme::preset(state.palette_index);
     let mut reorder_request: Option<Vec<i64>> = None;
+    // 主区正显示便签页面时，表情浏览项（全部/未分类/历史/分类）不高亮
+    let on_note_page = state.show_note_page;
     // 有卡片正在被拖动：分类行据此显示拖放高亮。
     // 普通模式拖动是原生拖出（不放分类），排序模式拖动才可放进分类。
     let dragging = state.drag.is_some() || state.sort_drag.is_some();
@@ -63,7 +65,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             ui,
             "▤  全部",
             Some(state.total_count),
-            state.selected == BrowseKey::All,
+            state.selected == BrowseKey::All && !on_note_page,
             false,
             false,
             p,
@@ -71,19 +73,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
         .clicked()
         {
             state.selected = BrowseKey::All;
+            state.show_note_page = false;
         }
 
         let resp = theme::list_item(
             ui,
             "▢  未分类",
             Some(state.uncategorized_count),
-            state.selected == BrowseKey::Uncategorized,
+            state.selected == BrowseKey::Uncategorized && !on_note_page,
             dragging,
             false,
             p,
         );
         if resp.clicked() {
             state.selected = BrowseKey::Uncategorized;
+            state.show_note_page = false;
         }
         state
             .sidebar_targets
@@ -94,7 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             ui,
             "历史",
             None,
-            state.selected == BrowseKey::History,
+            state.selected == BrowseKey::History && !on_note_page,
             false,
             false,
             p,
@@ -102,6 +106,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
         .clicked()
         {
             state.selected = BrowseKey::History;
+            state.show_note_page = false;
+        }
+
+        // 便签页面：主区整页的多条便签管理（置顶便签开关在顶栏工具组）
+        if theme::list_item(
+            ui,
+            "便签页面",
+            Some(state.notes.len() as i64),
+            state.show_note_page,
+            false,
+            false,
+            p,
+        )
+        .clicked()
+        {
+            state.show_note_page = true;
+            state.batch_mode = false;
+            state.sort_mode = false;
         }
 
         ui.add_space(theme::SPACE_SM);
@@ -143,6 +165,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                         let category = &categories[*idx];
                         if resp.clicked() {
                             state.selected = BrowseKey::Category(category.id);
+                            state.show_note_page = false;
                         }
                         if resp.drag_started() {
                             state.category_drag = Some(category.id);
@@ -266,7 +289,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                             draw_rect,
                             &category.name,
                             Some(category.count),
-                            state.selected == BrowseKey::Category(category.id),
+                            state.selected == BrowseKey::Category(category.id)
+                                && !on_note_page,
                             dragging,
                             hovered,
                             dragging && hovered,

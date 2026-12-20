@@ -49,6 +49,26 @@ pub struct AppState {
     pub show_settings: bool,
     /// 首次启动欢迎公告（使用说明）是否显示
     pub show_welcome: bool,
+    /// 置顶便签浮层是否打开（侧栏「便签」开关）
+    pub show_note: bool,
+    /// 主区是否显示便签页面（侧栏「便签页面」）
+    pub show_note_page: bool,
+    /// 全部便签（便签页面与置顶浮层共用同一份数据）
+    pub notes: Vec<db::Note>,
+    /// 便签页面上选中的便签 id
+    pub note_selected: Option<i64>,
+    /// 图钉钉住的便签 id（置顶浮层显示这条）
+    pub note_pinned: Option<i64>,
+    /// 置顶便签浮层的位置（关掉再开 / 重启后回到这里；None = 首次放右下角）
+    pub note_pos: Option<egui::Pos2>,
+    /// 图钉选择变了、还没写进 settings
+    pub note_pinned_dirty: bool,
+    /// 内容改过、还没写库的便签 id
+    pub note_dirty: std::collections::HashSet<i64>,
+    /// 便签多久没再改动（防抖写库，稳定 0.5s 才写）
+    pub note_dirty_since: Option<f64>,
+    /// 正在确认删除的便签 id
+    pub note_delete_confirm: Option<i64>,
     /// 欢迎公告内容（来自软件根目录 welcome.txt）
     pub welcome_doc: core::welcome_config::WelcomeDoc,
     /// 顶栏左上角的随机颜文字标志（启动时随机挑一个）
@@ -118,6 +138,8 @@ pub struct AppState {
     pub category_grab_offset: f32,
     /// 拖动分类时的目标插入位置（0..=分类数）
     pub category_drop_index: Option<usize>,
+    /// 网格拖动时按下点相对卡片中心的偏移（让被拖卡片跟随抓取点，不跳到指针中心）
+    pub grid_grab_offset: egui::Vec2,
     /// 分类行拖动排序时的动画偏移（id -> 当前 y 偏移），用于其他行平滑让位
     pub category_offsets: std::collections::HashMap<i64, f32>,
     /// 侧栏宽度占窗口宽度的比例（默认 0.2 ≈ 1:4，可拖分隔线调整）
@@ -169,6 +191,16 @@ impl Default for AppState {
             edge_snap: true,
             show_settings: false,
             show_welcome: false,
+            show_note: false,
+            show_note_page: false,
+            notes: Vec::new(),
+            note_selected: None,
+            note_pinned: None,
+            note_pos: None,
+            note_pinned_dirty: false,
+            note_dirty: std::collections::HashSet::new(),
+            note_dirty_since: None,
+            note_delete_confirm: None,
             welcome_doc: core::welcome_config::WelcomeDoc::default(),
             title_kaomoji: ui::top_bar::random_kaomoji(),
             category_dialog: None,
@@ -204,6 +236,7 @@ impl Default for AppState {
             category_drag: None,
             category_grab_offset: 0.0,
             category_drop_index: None,
+            grid_grab_offset: egui::Vec2::ZERO,
             category_offsets: std::collections::HashMap::new(),
             sidebar_ratio: 0.2,
             undo_stack: Vec::new(),
@@ -353,6 +386,9 @@ pub struct SavedUi {
     /// 设置窗口位置（像素）
     #[serde(default)]
     pub settings_pos: Option<[f32; 2]>,
+    /// 置顶便签浮层位置（像素；None = 还没拖过，首次放右下角）
+    #[serde(default)]
+    pub note_pos: Option<[f32; 2]>,
 }
 
 fn default_opacity() -> f32 {
@@ -390,6 +426,7 @@ impl Default for SavedUi {
             hotkey: default_hotkey(),
             minimize_to_tray: true,
             settings_pos: None,
+            note_pos: None,
         }
     }
 }
@@ -413,6 +450,7 @@ fn snapshot_ui(state: &AppState) -> SavedUi {
         hotkey: state.hotkey.clone(),
         minimize_to_tray: state.minimize_to_tray,
         settings_pos: state.settings_pos.map(|p| [p.x, p.y]),
+        note_pos: state.note_pos.map(|p| [p.x, p.y]),
     }
 }
 
@@ -443,6 +481,9 @@ pub struct App {
     pub fix_window_size: bool,
     /// 启动时读到的正常窗口几何字符串：隐藏到托盘退出时用它覆盖，避免存成 (0,0)
     pub saved_window_geometry: Option<String>,
+    /// 最近一次「窗口可见时」的实际几何字符串（用户拖动后的位置），隐藏退出时用它保存
+    pub last_visible_geometry: Option<String>,
+
     /// 已经应用到 egui 的样式参数（主题下标, 圆角, 字号）。
     /// 每帧开头比对，变了就立刻重设 Style，避免「一部分面板已按新配色画、一部分还是旧的」。
     pub applied_style: Option<(usize, f32, f32)>,
@@ -566,8 +607,19 @@ impl App {
         state.settings_pos = saved_ui
             .settings_pos
             .map(|p| egui::pos2(p[0], p[1]));
+        state.note_pos = saved_ui.note_pos.map(|p| egui::pos2(p[0], p[1]));
         state.show_names = saved_ui.show_names;
         state.edge_snap = saved_ui.edge_snap;
+        // 便签（多条）：旧版单条 ui.note 已在 db::init 里迁成第一条并钉住
+        if let Some(conn) = &conn {
+            state.notes = db::get_notes(conn).unwrap_or_default();
+            let pinned = db::get_setting(conn, "ui.note_pinned")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|id| state.notes.iter().any(|n| n.id == *id));
+            state.note_pinned = pinned;
+            state.note_selected = pinned.or_else(|| state.notes.first().map(|n| n.id));
+        }
+
         // 欢迎公告：读软件根目录的 welcome.txt（不存在会自动生成模板）
         state.welcome_doc = core::welcome_config::load();
         // 内容哈希和上次看过的不一样就弹一次（改文案不用手动加版本号）
@@ -630,6 +682,8 @@ impl App {
             pending_center,
             fix_window_size: geometry_broken,
             saved_window_geometry,
+            last_visible_geometry: None,
+
             applied_style: Some((saved_ui.palette, saved_ui.radius, saved_ui.font_size)),
             saved_ui,
             ui_dirty_since: None,
@@ -662,6 +716,124 @@ impl App {
         }
         self.saved_ui = current;
         self.ui_dirty_since = None;
+    }
+
+    /// 便签防抖落库：内容稳定 0.5s 后写进 notes 表；图钉选择变了立即写。
+    fn persist_note(&mut self, ctx: &egui::Context) {
+        if self.state.note_pinned_dirty {
+            self.save_note_pinned();
+        }
+        let Some(since) = self.state.note_dirty_since else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        if now - since >= 0.5 {
+            self.flush_note();
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 图钉（置顶便签）写进 settings 的 `ui.note_pinned`。
+    fn save_note_pinned(&mut self) {
+        if let Some(conn) = &self.conn {
+            let value = self
+                .state
+                .note_pinned
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if let Err(err) = db::set_setting(conn, "ui.note_pinned", &value) {
+                eprintln!("[db] 保存置顶便签失败: {err}");
+            }
+        }
+        self.state.note_pinned_dirty = false;
+    }
+
+    /// 立即把改过的便签写进数据库（退出/防抖到点时调用）。
+    fn flush_note(&mut self) {
+        self.save_note_pinned();
+        if let Some(conn) = &self.conn {
+            let now = chrono::Local::now().timestamp();
+            let dirty: Vec<i64> = self.state.note_dirty.drain().collect();
+            for id in dirty {
+                if let Some(note) = self.state.notes.iter_mut().find(|n| n.id == id) {
+                    if let Err(err) = db::update_note(conn, id, &note.title, &note.content, now) {
+                        eprintln!("[db] 保存便签失败: {err}");
+                    } else {
+                        note.updated_at = now;
+                    }
+                }
+            }
+        }
+        self.state.note_dirty_since = None;
+    }
+
+    /// 新建一条便签并选中它；当前没有置顶便签时自动把它钉住（否则置顶浮层会是空的）。
+    fn create_note(&mut self) {
+        let now = chrono::Local::now().timestamp();
+        let id = match &self.conn {
+            Some(conn) => match db::insert_note(conn, "", "", now) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("[db] 新建便签失败: {err}");
+                    self.toast("新建便签失败".to_owned());
+                    return;
+                }
+            },
+            None => self.state.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1,
+        };
+        self.state.notes.insert(
+            0,
+            db::Note {
+                id,
+                title: String::new(),
+                content: String::new(),
+                updated_at: now,
+            },
+        );
+        self.state.note_selected = Some(id);
+        if self.state.note_pinned.is_none() {
+            self.state.note_pinned = Some(id);
+            self.state.note_pinned_dirty = true;
+        }
+    }
+
+    /// 删除一条便签：被删的是当前选中/置顶便签时，把选中与图钉交给剩下的第一条。
+    fn delete_note(&mut self, id: i64) {
+        if let Some(conn) = &self.conn {
+            if let Err(err) = db::delete_note(conn, id) {
+                eprintln!("[db] 删除便签失败: {err}");
+                self.toast("删除便签失败".to_owned());
+                return;
+            }
+        }
+        self.state.notes.retain(|n| n.id != id);
+        self.state.note_dirty.remove(&id);
+        let first = self.state.notes.first().map(|n| n.id);
+        if self.state.note_selected == Some(id) {
+            self.state.note_selected = first;
+        }
+        if self.state.note_pinned == Some(id) {
+            self.state.note_pinned = first;
+            self.state.note_pinned_dirty = true;
+        }
+    }
+
+    /// 把最后可见的窗口几何直接写进 `data/window_state.ron`。
+    /// 托盘「退出」用 process::exit，eframe 的持久化不会执行，所以必须手动写。
+    fn save_window_geometry_file(&self) {
+        let Some(geo) = self
+            .last_visible_geometry
+            .clone()
+            .or_else(|| self.saved_window_geometry.clone())
+        else {
+            return;
+        };
+        let path = self.state.data_dir.join("window_state.ron");
+        let content = format!("{{\n    \"window\": \"{geo}\",\n}}\n");
+        if let Err(err) = std::fs::write(&path, content) {
+            eprintln!("[window] 保存窗口位置失败: {err}");
+        }
     }
 
     /// 界面设置（主题/透明度/圆角/字号/显示名称/边缘吸附/字体）变化后写库。
@@ -1226,8 +1398,9 @@ impl App {
 
         let mut view_list = view.clone();
         let moved = view_list.remove(pos);
-        let insert_at = if target > pos { target - 1 } else { target };
-        view_list.insert(insert_at.min(view_list.len()), moved);
+        // target 是「移除后的最终索引」语义（拖动中的让位与松手落位共用同一规则），
+        // 这里直接 insert，不能再做 ±1 调整，否则会差一位。
+        view_list.insert(target.min(view_list.len()), moved);
 
         // 数据库只有全库一个 sort_order：把移动项插到「全库序列」里对应邻居的位置，
         // 这样在分类/搜索过滤视图里排序也不会打乱其他分类的顺序。
@@ -1439,11 +1612,16 @@ impl eframe::App for App {
     /// 避免「拖完滑块马上关窗口」丢掉最后一次改动。
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.flush_ui_settings();
+        self.flush_note();
         // 隐藏到托盘时 eframe 会把窗口几何存成 (0,0)/(-32000,-32000)，下次启动就变成
         // 一个极小的窗口。这里用启动时读到的正常几何覆盖回去。
         if self.state.window_hidden {
-            if let Some(good) = &self.saved_window_geometry {
-                storage.set_string("window", good.clone());
+            let good = self
+                .last_visible_geometry
+                .clone()
+                .or_else(|| self.saved_window_geometry.clone());
+            if let Some(good) = good {
+                storage.set_string("window", good);
             }
         }
     }
@@ -1461,12 +1639,29 @@ impl eframe::App for App {
             crate::core::tray::remove(windows::Win32::Foundation::HWND(hwnd as _));
         }
         self.flush_ui_settings();
+        self.flush_note();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // 记录主窗口屏幕矩形：设置窗口首次打开时放在它右侧
         if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
             self.state.main_rect = Some(rect);
+        }
+        // 记录「窗口可见时」的实际几何：隐藏到托盘退出时用它保存，
+        // 否则会存成启动时的旧位置（用户反馈「软件打开时初始位置错误」）。
+        if !self.state.window_hidden {
+            if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                let inner = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.size()));
+                if let Some(inner) = inner {
+                    if inner.x > 200.0 && inner.y > 200.0 {
+                        let scale = ui.ctx().pixels_per_point();
+                        self.last_visible_geometry = Some(format!(
+                            "(normal_geometry:(outer_position_pixels:Some((x:{},y:{})),scale_factor:{},inner_size_points:(x:{},y:{})),fullscreen:false,maximized:false)",
+                            rect.min.x, rect.min.y, scale, inner.x, inner.y
+                        ));
+                    }
+                }
+            }
         }
         // 样式（配色/圆角/字号）必须在画任何面板之前应用：
         // 否则会出现「有的面板已按新配色、有的还是旧配色」的混搭画面。
@@ -1572,6 +1767,11 @@ impl eframe::App for App {
                         self.quit_requested = true;
                         // 先把界面设置落盘、移除托盘图标（process::exit 不会跑 Drop/on_exit）
                         self.flush_ui_settings();
+                        self.flush_note();
+                        // 托盘退出走 process::exit，eframe 的持久化不会执行 →
+                        // 窗口位置/尺寸从来没被保存（用户反馈「每次重启位置不对」）。
+                        // 这里手动把最后可见几何写进 window_state.ron。
+                        self.save_window_geometry_file();
                         #[cfg(windows)]
                         if let Some(hwnd) = self.hwnd {
                             crate::core::tray::remove(windows::Win32::Foundation::HWND(hwnd as _));
@@ -1622,6 +1822,11 @@ impl eframe::App for App {
             }
         }
         // 批量模式操作条（顶栏下方）
+        // 便签页面在主区整页显示，表情的批量/排序模式在页面里不起作用，先清掉
+        if self.state.show_note_page {
+            self.state.batch_mode = false;
+            self.state.sort_mode = false;
+        }
         if let Some(action) = ui::batch_bar::show(ui, &mut self.state) {
             self.handle_batch_action(action);
         }
@@ -1645,9 +1850,14 @@ impl eframe::App for App {
             self.export_zip(scope);
         }
 
+        // 主区：便签页面开启时画便签页面，否则画表情网格。
         // 网格：单击 / 拖动松手 = 复制到剪贴板；拖到侧栏分类行松手 = 加入分类 / 移出当前分类。
         // 拖到窗口外松手时，除了复制，还会激活鼠标下的窗口并自动 Ctrl+V 粘贴。
-        let grid_action = ui::grid::show(ui, &mut self.state);
+        let grid_action = if self.state.show_note_page {
+            ui::grid::GridAction::default()
+        } else {
+            ui::grid::show(ui, &mut self.state)
+        };
         if let Some((id, path)) = grid_action.copy {
             match crate::core::clipboard::copy_as_hdrop(&path) {
                 Ok(()) => {
@@ -1722,8 +1932,24 @@ impl eframe::App for App {
             self.reorder_emoji(id, target);
         }
 
+        // 便签页面（主区整页）：左侧便签列表 + 右侧编辑；批量/排序模式在页面里不起作用
+        if self.state.show_note_page {
+            if let Some(action) = ui::note::show_page(ui, &mut self.state) {
+                match action {
+                    ui::note::NoteAction::New => self.create_note(),
+                    ui::note::NoteAction::Delete(id) => self.delete_note(id),
+                }
+            }
+        }
+
         // 设置：独立窗口（真正独立的 OS 窗口，不受主窗口大小限制）
         ui::settings::show_window(ui.ctx(), &mut self.state);
+
+        // 便签面板：内容变化后 0.5s 自动落库
+        if ui::note::show(ui.ctx(), &mut self.state) {
+            self.state.note_dirty_since = Some(ui.ctx().input(|i| i.time));
+        }
+        self.persist_note(ui.ctx());
 
         // 首次启动的欢迎公告：关掉后把「看过这一版内容」的哈希写进库，改文案后会自动再弹
         if ui::welcome::show(ui.ctx(), &mut self.state) {

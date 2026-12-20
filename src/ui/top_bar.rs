@@ -169,6 +169,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                             .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
                         ui.close();
                     }
+                    if ui
+                        .selectable_label(state.show_note, "便签")
+                        .clicked()
+                    {
+                        state.show_note = !state.show_note;
+                        ui.close();
+                    }
                     if ui.button("设置").clicked() {
                         crate::ui::settings::toggle(ui.ctx(), state);
                         ui.close();
@@ -223,6 +230,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
 
                 ui.separator();
 
+                // 便签：开关主窗口右下角的置顶便签浮层
+                if theme::pill_button(ui, "便签", state.show_note, true, p).clicked() {
+                    state.show_note = !state.show_note;
+                }
+
+                ui.separator();
+
                 if theme::pill_button(ui, "设置", state.show_settings, true, p).clicked() {
                     crate::ui::settings::toggle(ui.ctx(), state);
                 }
@@ -249,7 +263,7 @@ fn buttons_width(ui: &egui::Ui, state: &AppState, p: &theme::Palette, avail: f32
     } else if narrow {
         vec!["排序", "批量", "更多"]
     } else {
-        vec!["排序", "批量", "导入", "导出", pin, "设置"]
+        vec!["排序", "批量", "导入", "导出", pin, "便签", "设置"]
     };
     let font = egui::FontId::proportional(14.0);
 
@@ -261,9 +275,9 @@ fn buttons_width(ui: &egui::Ui, state: &AppState, p: &theme::Palette, avail: f32
         width += galley.size().x + 20.0;
         width += ui.spacing().item_spacing.x;
     }
-    // 宽窗口有 3 条分隔线；窄窗口没有
+    // 宽窗口有 4 条分隔线；窄窗口没有
     if !narrow {
-        width += 3.0 * (ui.spacing().item_spacing.x * 2.0 + 1.0);
+        width += 4.0 * (ui.spacing().item_spacing.x * 2.0 + 1.0);
     }
     width
 }

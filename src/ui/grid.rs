@@ -184,6 +184,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let batch_selected = &state.batch_selected;
     let box_start = &mut state.batch_box_start;
     let box_rect = &mut state.batch_box_rect;
+    let grab_offset = &mut state.grid_grab_offset;
 
     egui::CentralPanel::default()
         .show(ui, |ui| {
@@ -405,17 +406,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             }
                         }
                     }
-                    // 目标顺序：把被拖卡片插到指针位置（与松手后的 reorder 语义一致）
+                    // 目标顺序：按「被拖卡片的边框」判定——取与卡片矩形重叠面积最大的格子，
+                    // 作为最终落位索引（remove 后直接 insert(target)，语义统一）。
+                    let drag_rect = Rect::from_center_size(
+                        pos - *grab_offset,
+                        cell_layout
+                            .first()
+                            .map(|(_, r)| r.size())
+                            .unwrap_or(egui::vec2(120.0, 120.0)),
+                    );
+                    let target = sort_target_index(&cell_layout, drag_rect, emojis.len());
                     let mut order: Vec<i64> = emojis.iter().map(|emoji| emoji.id).collect();
                     let from = order.iter().position(|id| *id == drag_id);
                     if let Some(from) = from {
                         order.remove(from);
-                        let mut insert_at = insertion_index(&cell_layout, pos, emojis.len());
-                        if insert_at > from {
-                            insert_at -= 1;
-                        }
-                        let insert_at = insert_at.min(order.len());
-                        order.insert(insert_at, drag_id);
+                        order.insert(target.min(order.len()), drag_id);
                     }
 
                     // 其他卡片向新格子的中心平滑过渡
@@ -428,9 +433,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             *current = current.lerp(goal, 0.35);
                         }
                     }
-                    // 被拖卡片跟随指针
+                    // 被拖卡片跟随鼠标（保持抓取点）：拖动时由用户自己控制位置，
+                    // 落位判定按卡片边框重叠面积决定，二者一致。
                     if let Some(entry) = grid.sort_positions.get_mut(&drag_id) {
-                        *entry = pos;
+                        *entry = pos - *grab_offset;
                     }
                     ctx.request_repaint();
                 }
@@ -460,6 +466,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     // （把分类拖动放在排序模式里，普通模式的拖动留给「拖出/复制」）
                     if resp.drag_started() {
                         *sort_drag = Some(e.id);
+                        // 记住按下点相对卡片中心的偏移，拖动时卡片跟随抓取点（不跳）
+                        *grab_offset = pointer.unwrap_or(rect.center()) - rect.center();
                     }
                     if resp.drag_stopped() {
                         if let Some(id) = sort_drag.take() {
@@ -469,8 +477,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             {
                                 action.drop_move = Some((id, target));
                             } else if let Some(pos) = pointer {
-                                action.reorder =
-                                    Some((id, insertion_index(&cell_layout, pos, emojis.len())));
+                                let drag_rect = Rect::from_center_size(
+                                    pos - *grab_offset,
+                                    cell_layout
+                                        .first()
+                                        .map(|(_, r)| r.size())
+                                        .unwrap_or(egui::vec2(120.0, 120.0)),
+                                );
+                                action.reorder = Some((
+                                    id,
+                                    sort_target_index(&cell_layout, drag_rect, emojis.len()),
+                                ));
                             }
                         }
                     }
@@ -507,6 +524,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     if resp.drag_started() {
                         let path = data_dir.join(&e.file_path);
                         *drag = Some(crate::DragState { id: e.id, path });
+                        *grab_offset = pointer.unwrap_or(rect.center()) - rect.center();
                     }
                     // 普通模式拖动：松手落在侧栏分类行 = 加入该分类（或从当前分类移出）；
                     // 落在别处 = 复制到剪贴板
@@ -529,8 +547,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
 
                 // 被拖动的卡片不在这里画：改由末尾的 Tooltip 层绘制，
                 // 这样拖到侧栏分类行上方时缩略图仍浮在最上层，不会被分类栏/提示压住。
-                let is_dragged =
-                    *sort_drag == Some(e.id) || drag.as_ref().map(|d| d.id) == Some(e.id);
+                // 普通拖动：卡片由 Tooltip 层跟随指针绘制，这里跳过；
+                // 排序拖动：卡片按槽位（sort_positions）正常绘制，这里不跳过。
+                let is_dragged = drag.as_ref().map(|d| d.id) == Some(e.id);
                 if is_dragged {
                     continue;
                 }
@@ -827,7 +846,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
 
             // 拖动中：在 Tooltip 层画被拖卡片（半透明背景 + 半透明缩略图），随指针移动。
             // 顶层绘制才能盖住左侧分类栏；半透明才看得清下面的分类行/其他卡片。
-            let preview_id = (*sort_drag).or_else(|| drag.as_ref().map(|d| d.id));
+            let preview_id = drag.as_ref().map(|d| d.id);
             if let Some(id) = preview_id {
                 if let Some(pos) = pointer {
                     let preview_thumb = emojis.iter().find(|e| e.id == id).and_then(|e| {
@@ -841,7 +860,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             egui::Id::unique("grid_drag_preview"),
                         );
                         let painter = ctx.layer_painter(layer);
-                        let card = Rect::from_center_size(pos, egui::vec2(size, size));
+                        let card = Rect::from_center_size(
+                            pos - *grab_offset,
+                            egui::vec2(size, size),
+                        );
                         painter.rect_filled(
                             card,
                             radius,
@@ -971,20 +993,54 @@ fn insertion_index(cells: &[(usize, Rect)], pos: egui::Pos2, total: usize) -> us
     if cells.is_empty() {
         return 0;
     }
-    let mut best = (f32::MAX, 0usize);
-    for (i, (_, rect)) in cells.iter().enumerate() {
-        let distance = (rect.center() - pos).length();
-        if distance < best.0 {
-            best = (distance, i);
+    // 行优先判定：按「行从上到下、行内从左到右」找第一个位于指针之后的格子。
+    // 旧实现用「距离最近的格子 + 只看 x」，多行网格里指针在行间时容易跳到别的行，
+    // 换位临界点会来回跳（用户反馈「排序图片出错，切换顺序的临界点」）。
+    // 这里加 0.35 的缓冲：指针明显进入某行/左半格才切，临界点不抖。
+    for (emoji_index, rect) in cells {
+        let dy = pos.y - rect.center().y;
+        let h = rect.height();
+        if dy < -h * 0.35 {
+            // 指针在这一整行上方 → 插到该行第一个格子之前
+            return (*emoji_index).min(total);
+        }
+        if dy <= h * 0.35 {
+            // 同一行内：只在格子左半才插到它之前
+            if pos.x < rect.center().x {
+                return (*emoji_index).min(total);
+            }
+            continue;
+        }
+        // 指针在这一行下方 → 继续看下一行
+    }
+    total
+}
+
+/// 排序落位：取与「被拖卡片矩形」重叠面积最大的格子索引（最终位置语义）。
+/// 没有重叠时退回最近格子；返回值是 remove 后可直接 insert 的索引。
+fn sort_target_index(cells: &[(usize, Rect)], drag_rect: Rect, total: usize) -> usize {
+    let mut best_area = 0.0f32;
+    let mut best = cells.first().map(|(index, _)| *index).unwrap_or(0);
+    for (emoji_index, rect) in cells {
+        let inter = drag_rect.intersect(*rect);
+        let area = inter.width().max(0.0) * inter.height().max(0.0);
+        if area > best_area + 0.5 {
+            best_area = area;
+            best = *emoji_index;
         }
     }
-    let (emoji_index, rect) = cells[best.1];
-    let index = if pos.x < rect.center().x {
-        emoji_index
-    } else {
-        emoji_index + 1
-    };
-    index.min(total)
+    if best_area <= 0.5 {
+        let center = drag_rect.center();
+        let mut dist = f32::MAX;
+        for (emoji_index, rect) in cells {
+            let d = (rect.center() - center).length();
+            if d < dist {
+                dist = d;
+                best = *emoji_index;
+            }
+        }
+    }
+    best.min(total.saturating_sub(1))
 }
 
 /// 框选：按网格几何计算矩形内的卡片 id（只算当前可见行范围内）。

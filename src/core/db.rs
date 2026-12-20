@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- 便签：可多条，每条的标题 + 内容；置顶哪条记在 settings 的 ui.note_pinned
+CREATE TABLE IF NOT EXISTS notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// 软件根目录。
@@ -296,6 +304,7 @@ pub fn init() -> Result<Connection> {
         [],
     );
     migrate_multi_category(&conn)?;
+    migrate_legacy_note(&conn)?;
     Ok(conn)
 }
 
@@ -761,6 +770,78 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// 一条便签（可有多条，标题可空）。
+#[derive(Clone, Debug)]
+pub struct Note {
+    pub id: i64,
+    pub title: String,
+    pub content: String,
+    /// 最后编辑时间（Unix 秒）
+    pub updated_at: i64,
+}
+
+/// 读取全部便签（新建的在前，按 id 倒序，编辑时列表顺序不跳动）
+pub fn get_notes(conn: &Connection) -> Result<Vec<Note>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, content, updated_at FROM notes ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(Note {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            content: row.get(2)?,
+            updated_at: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// 新建一条便签，返回 id。
+pub fn insert_note(conn: &Connection, title: &str, content: &str, updated_at: i64) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO notes (title, content, updated_at) VALUES (?1, ?2, ?3)",
+        params![title, content, updated_at],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 保存一条便签的标题与内容。
+pub fn update_note(conn: &Connection, id: i64, title: &str, content: &str, updated_at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE notes SET title = ?1, content = ?2, updated_at = ?3 WHERE id = ?4",
+        params![title, content, updated_at, id],
+    )?;
+    Ok(())
+}
+
+/// 删除一条便签。
+pub fn delete_note(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// 旧版只有一份便签（settings 键 `ui.note`）时，把它迁成第一条便签并设为置顶。
+/// 只在 notes 表为空时执行；迁移成功后删除旧键，避免以后删光便签时又迁出一份。
+pub fn migrate_legacy_note(conn: &Connection) -> Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
+    if count > 0 {
+        return Ok(());
+    }
+    let Some(legacy) = get_setting(conn, "ui.note") else {
+        return Ok(());
+    };
+    if legacy.trim().is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Local::now().timestamp();
+    let tx = conn.unchecked_transaction()?;
+    let id = insert_note(conn, "", &legacy, now)?;
+    set_setting(conn, "ui.note_pinned", &id.to_string())?;
+    conn.execute("DELETE FROM settings WHERE key = 'ui.note'", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,4 +1129,38 @@ fn history_tracks_recent_uses() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].id, id2);
     assert_eq!(history[1].id, id1);
+}
+
+/// 多条便签的增删改查，以及旧版单条便签（ui.note）只迁移一次。
+#[test]
+fn notes_crud_and_legacy_migration() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+
+    set_setting(&conn, "ui.note", "旧的便签内容").unwrap();
+    migrate_legacy_note(&conn).unwrap();
+    let notes = get_notes(&conn).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].content, "旧的便签内容");
+    assert!(get_setting(&conn, "ui.note").is_none());
+    assert_eq!(
+        get_setting(&conn, "ui.note_pinned"),
+        Some(notes[0].id.to_string())
+    );
+
+    // 再跑一次不会重复迁移
+    migrate_legacy_note(&conn).unwrap();
+    assert_eq!(get_notes(&conn).unwrap().len(), 1);
+
+    let b = insert_note(&conn, "标题B", "内容B", 20).unwrap();
+    update_note(&conn, b, "标题B2", "内容B2", 30).unwrap();
+    let notes = get_notes(&conn).unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].id, b);
+    assert_eq!(notes[0].title, "标题B2");
+    assert_eq!(notes[0].content, "内容B2");
+    assert_eq!(notes[0].updated_at, 30);
+
+    delete_note(&conn, b).unwrap();
+    assert_eq!(get_notes(&conn).unwrap().len(), 1);
 }

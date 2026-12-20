@@ -6,6 +6,7 @@ pub mod export_dialog;
 pub mod grid;
 pub mod import_dialog;
 pub mod move_dialog;
+pub mod note;
 pub mod rename_dialog;
 pub mod settings;
 pub mod sidebar;
