@@ -91,7 +91,8 @@ pub struct GridAction {
     /// 右键「在文件夹中打开」：要在资源管理器里选中的文件
     pub reveal: Option<PathBuf>,
     /// 拖动卡片松手在侧栏分类行上：加入该分类 / 从当前分类移除（见 App 层）
-    pub drop_move: Option<(i64, DropTarget)>,
+    /// 批量拖动时是整组 id
+    pub drop_move: Option<(Vec<i64>, DropTarget)>,
     /// 右键「从当前分类移除」：(ids, 当前分类 id)
     pub remove_from_category: Option<(Vec<i64>, i64)>,
     /// 历史视图里的「从历史移除」：只清 last_used_at，不删图片
@@ -101,8 +102,8 @@ pub struct GridAction {
     /// 批量模式：框选松手时要勾选的 id
     /// 批量模式：拖动框选松手时要切换勾选状态的卡片 id（已选变取消、未选变选中）
     pub box_select: Option<Vec<i64>>,
-    /// 排序模式：松手后把卡片移到目标索引（插入位置）
-    pub reorder: Option<(i64, usize)>,
+    /// 排序模式：松手后把卡片（批量拖动时是整组）移到目标起始索引（最终位置语义）
+    pub reorder: Option<(Vec<i64>, usize)>,
 }
 
 /// 网格的纹理 / 动图缓存。放在 `AppState` 里跨帧复用。
@@ -180,6 +181,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let move_dialog = &mut state.move_dialog;
     let drag = &mut state.drag;
     let sort_drag = &mut state.sort_drag;
+    let sort_drag_group = &mut state.sort_drag_group;
     let batch_selected = &state.batch_selected;
     let box_start = &mut state.batch_box_start;
     let box_rect = &mut state.batch_box_rect;
@@ -405,37 +407,56 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             }
                         }
                     }
-                    // 目标顺序：按「被拖卡片的边框」判定——取与卡片矩形重叠面积最大的格子，
-                    // 作为最终落位索引（remove 后直接 insert(target)，语义统一）。
-                    let drag_rect = Rect::from_center_size(
-                        pos - *grab_offset,
-                        cell_layout
-                            .first()
-                            .map(|(_, r)| r.size())
-                            .unwrap_or(egui::vec2(120.0, 120.0)),
-                    );
-                    let target = sort_target_index(&cell_layout, drag_rect, emojis.len());
-                    let mut order: Vec<i64> = emojis.iter().map(|emoji| emoji.id).collect();
-                    let from = order.iter().position(|id| *id == drag_id);
-                    if let Some(from) = from {
-                        order.remove(from);
-                        order.insert(target.min(order.len()), drag_id);
-                    }
-
-                    // 其他卡片向新格子的中心平滑过渡
-                    for (new_index, id) in order.iter().enumerate() {
-                        if let Some((_, target_rect)) =
-                            cell_layout.iter().find(|(index, _)| *index == new_index)
-                        {
-                            let goal = target_rect.center();
-                            let current = grid.sort_positions.entry(*id).or_insert(goal);
-                            *current = current.lerp(goal, 0.35);
+                    let cell_size = cell_layout
+                        .first()
+                        .map(|(_, r)| r.size())
+                        .unwrap_or(egui::vec2(120.0, 120.0));
+                    // 目标顺序：按「锚点卡片的边框」判定——取与卡片矩形重叠面积最大的格子；
+                    // 批量拖动时整组按同样规则插到目标位置，组内相对顺序保持不变。
+                    let drag_rect = Rect::from_center_size(pos - *grab_offset, cell_size);
+                    let group: Vec<i64> = if sort_drag_group.is_empty() {
+                        vec![drag_id]
+                    } else {
+                        sort_drag_group.clone()
+                    };
+                    if let Some((order, _start)) =
+                        group_preview_order(emojis, &cell_layout, drag_id, &group, drag_rect)
+                    {
+                        // 其他卡片向新格子的中心平滑过渡
+                        for (new_index, id) in order.iter().enumerate() {
+                            if group.contains(id) {
+                                continue;
+                            }
+                            if let Some((_, target_rect)) =
+                                cell_layout.iter().find(|(index, _)| *index == new_index)
+                            {
+                                let goal = target_rect.center();
+                                let current = grid.sort_positions.entry(*id).or_insert(goal);
+                                *current = current.lerp(goal, 0.35);
+                            }
                         }
-                    }
-                    // 被拖卡片跟随鼠标（保持抓取点）：拖动时由用户自己控制位置，
-                    // 落位判定按卡片边框重叠面积决定，二者一致。
-                    if let Some(entry) = grid.sort_positions.get_mut(&drag_id) {
-                        *entry = pos - *grab_offset;
+                        // 拖动组整体跟随鼠标（保持抓取点），组内各卡片保持预览槽位里的相对位置
+                        let anchor_center = pos - *grab_offset;
+                        let anchor_slot = cell_layout
+                            .iter()
+                            .find(|(index, _)| order.get(*index).copied() == Some(drag_id))
+                            .map(|(_, r)| r.center());
+                        if let Some(anchor_slot) = anchor_slot {
+                            for id in &order {
+                                if !group.contains(id) {
+                                    continue;
+                                }
+                                if let Some((_, slot_rect)) = cell_layout
+                                    .iter()
+                                    .find(|(index, _)| order.get(*index).copied() == Some(*id))
+                                {
+                                    let center = anchor_center + (slot_rect.center() - anchor_slot);
+                                    grid.sort_positions.insert(*id, center);
+                                }
+                            }
+                        } else if let Some(entry) = grid.sort_positions.get_mut(&drag_id) {
+                            *entry = anchor_center;
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -445,10 +466,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
 
             // 排序拖动卡片与悬停卡片放到最后绘制，保证它们在图层最上方
             if let Some(drag_id) = *sort_drag {
-                if let Some(pos) = cells.iter().position(|(_, _, _, e)| e.id == drag_id) {
-                    let item = cells.remove(pos);
-                    cells.push(item);
+                let group: Vec<i64> = if sort_drag_group.is_empty() {
+                    vec![drag_id]
+                } else {
+                    sort_drag_group.clone()
+                };
+                let mut moved = Vec::new();
+                let mut i = 0;
+                while i < cells.len() {
+                    if group.contains(&cells[i].3.id) {
+                        moved.push(cells.remove(i));
+                    } else {
+                        i += 1;
+                    }
                 }
+                cells.extend(moved);
             }
             if !sort_mode {
                 if let Some(hover_id) = grid.hover_id {
@@ -467,28 +499,58 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         *sort_drag = Some(e.id);
                         // 记住按下点相对卡片中心的偏移，拖动时卡片跟随抓取点（不跳）
                         *grab_offset = pointer.unwrap_or(rect.center()) - rect.center();
+                        // 批量 + 排序同时开启：按住已选中的卡片拖 = 拖动所有已选（同置顶区域、
+                        // 保持视图顺序）；拖未选中的卡片 = 只拖这一张；排序单独开启时也只拖这一张。
+                        let group: Vec<i64> = if batch_mode
+                            && batch_selected.contains(&e.id)
+                            && batch_selected.len() > 1
+                        {
+                            emojis
+                                .iter()
+                                .filter(|item| {
+                                    item.is_pinned == e.is_pinned
+                                        && batch_selected.contains(&item.id)
+                                })
+                                .map(|item| item.id)
+                                .collect()
+                        } else {
+                            vec![e.id]
+                        };
+                        *sort_drag_group = group;
                     }
                     if resp.drag_stopped() {
                         if let Some(id) = sort_drag.take() {
+                            let group = if sort_drag_group.is_empty() {
+                                vec![id]
+                            } else {
+                                std::mem::take(sort_drag_group)
+                            };
                             grid.sort_positions.clear();
                             if let Some(target) =
                                 pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
                             {
-                                action.drop_move = Some((id, target));
+                                action.drop_move = Some((group, target));
                             } else if let Some(pos) = pointer {
-                                let drag_rect = Rect::from_center_size(
-                                    pos - *grab_offset,
-                                    cell_layout
-                                        .first()
-                                        .map(|(_, r)| r.size())
-                                        .unwrap_or(egui::vec2(120.0, 120.0)),
-                                );
-                                action.reorder = Some((
+                                let cell_size = cell_layout
+                                    .first()
+                                    .map(|(_, r)| r.size())
+                                    .unwrap_or(egui::vec2(120.0, 120.0));
+                                let drag_rect = Rect::from_center_size(pos - *grab_offset, cell_size);
+                                if let Some((_, start)) = group_preview_order(
+                                    emojis,
+                                    &cell_layout,
                                     id,
-                                    sort_target_index(&cell_layout, drag_rect, emojis.len()),
-                                ));
+                                    &group,
+                                    drag_rect,
+                                ) {
+                                    action.reorder = Some((group, start));
+                                }
                             }
                         }
+                    }
+                    // 批量 + 排序同时开启时：单击仍 = 勾选 / 取消勾选
+                    if batch_mode && resp.clicked() {
+                        action.toggle_select = Some(e.id);
                     }
                 } else if batch_mode {
                     // 批量模式：整卡单击 = 勾选 / 取消勾选，不复制；
@@ -532,7 +594,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             if let Some(target) =
                                 pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
                             {
-                                action.drop_move = Some((dragged.id, target));
+                                action.drop_move = Some((vec![dragged.id], target));
                             } else {
                                 action.copy = Some((dragged.id, dragged.path));
                             }
@@ -774,7 +836,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 });
 
                 // 正在被拖动的卡片整块压暗，表示已经「拿起」
-                if drag.as_ref().map(|d| d.id) == Some(e.id) || *sort_drag == Some(e.id) {
+                if drag.as_ref().map(|d| d.id) == Some(e.id) || sort_drag_group.contains(&e.id) {
                     painter.rect_filled(render_rect, radius, egui::Color32::from_black_alpha(70));
                 }
 
@@ -812,20 +874,33 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         if let Some(target) =
                             pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
                         {
-                            action.drop_move = Some((dragged.id, target));
+                            action.drop_move = Some((vec![dragged.id], target));
                         } else if pointer.is_some() {
                             action.copy = Some((dragged.id, dragged.path));
                         }
                     }
                     if let Some(id) = sort_drag.take() {
                         grid.sort_positions.clear();
+                        let group = if sort_drag_group.is_empty() {
+                            vec![id]
+                        } else {
+                            std::mem::take(sort_drag_group)
+                        };
                         if let Some(target) =
                             pointer.and_then(|pos| hit_drop_target(sidebar_targets, pos))
                         {
-                            action.drop_move = Some((id, target));
+                            action.drop_move = Some((group, target));
                         } else if let Some(pos) = pointer {
-                            action.reorder =
-                                Some((id, insertion_index(&cell_layout, pos, emojis.len())));
+                            let cell_size = cell_layout
+                                .first()
+                                .map(|(_, r)| r.size())
+                                .unwrap_or(egui::vec2(120.0, 120.0));
+                            let drag_rect = Rect::from_center_size(pos - *grab_offset, cell_size);
+                            if let Some((_, start)) =
+                                group_preview_order(emojis, &cell_layout, id, &group, drag_rect)
+                            {
+                                action.reorder = Some((group, start));
+                            }
                         }
                     }
                 }
@@ -923,10 +998,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             }
             // 排序模式拖动同理：分类行高亮由 sidebar 按 sort_drag 显示
             if let Some(dragged_id) = *sort_drag {
+                let group: Vec<i64> = if sort_drag_group.is_empty() {
+                    vec![dragged_id]
+                } else {
+                    sort_drag_group.clone()
+                };
+                // 被拖组「全部成员都在」的分类：只有全部已在某分类里才提示「已在 X 中」
                 let dragged_categories: Vec<i64> = emojis
                     .iter()
-                    .find(|e| e.id == dragged_id)
+                    .filter(|e| group.contains(&e.id))
                     .map(|e| e.category_ids.clone())
+                    .reduce(|acc, list| {
+                        acc.into_iter()
+                            .filter(|id| list.contains(id))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if let Some(pos) = pointer {
                     draw_drag_hint(
@@ -936,12 +1022,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         sidebar_targets,
                         categories,
                         &dragged_categories,
-                        "松开换位",
+                        if group.len() > 1 {
+                            "松开批量换位"
+                        } else {
+                            "松开换位"
+                        },
                     );
                 }
                 // 拖到窗口外松手时清掉排序拖动状态，避免一直卡在拖动
                 if !ctx.input(|i| i.pointer.primary_down()) {
                     *sort_drag = None;
+                    sort_drag_group.clear();
                     grid.sort_positions.clear();
                 }
                 ctx.request_repaint();
@@ -997,34 +1088,6 @@ fn empty_state(ui: &mut egui::Ui, p: &theme::Palette) {
     );
 }
 
-/// 指针位置最接近的插入位置（0..=total）：落在卡片左半插入到它前面，右半插入到它后面。
-fn insertion_index(cells: &[(usize, Rect)], pos: egui::Pos2, total: usize) -> usize {
-    if cells.is_empty() {
-        return 0;
-    }
-    // 行优先判定：按「行从上到下、行内从左到右」找第一个位于指针之后的格子。
-    // 旧实现用「距离最近的格子 + 只看 x」，多行网格里指针在行间时容易跳到别的行，
-    // 换位临界点会来回跳（用户反馈「排序图片出错，切换顺序的临界点」）。
-    // 这里加 0.35 的缓冲：指针明显进入某行/左半格才切，临界点不抖。
-    for (emoji_index, rect) in cells {
-        let dy = pos.y - rect.center().y;
-        let h = rect.height();
-        if dy < -h * 0.35 {
-            // 指针在这一整行上方 → 插到该行第一个格子之前
-            return (*emoji_index).min(total);
-        }
-        if dy <= h * 0.35 {
-            // 同一行内：只在格子左半才插到它之前
-            if pos.x < rect.center().x {
-                return (*emoji_index).min(total);
-            }
-            continue;
-        }
-        // 指针在这一行下方 → 继续看下一行
-    }
-    total
-}
-
 /// 排序落位：取与「被拖卡片矩形」重叠面积最大的格子索引（最终位置语义）。
 /// 没有重叠时退回最近格子；返回值是 remove 后可直接 insert 的索引。
 fn sort_target_index(cells: &[(usize, Rect)], drag_rect: Rect, total: usize) -> usize {
@@ -1050,6 +1113,59 @@ fn sort_target_index(cells: &[(usize, Rect)], drag_rect: Rect, total: usize) -> 
         }
     }
     best.min(total.saturating_sub(1))
+}
+
+/// 批量拖动预览：把拖动组从当前视图里取出，按锚点（按住的那张卡片）的落位插回去。
+///
+/// - `group`：本次一起拖动的卡片 id（批量拖动时是选中的同区卡片；单张拖动时只有锚点）
+/// - 组内顺序保持当前视图顺序；`drag_rect` 是锚点卡片当前跟随指针的矩形
+/// - 返回 `(预览后的完整视图顺序, 整组在最终顺序里的起始索引)`；
+///   置顶区与普通区互不越界，整组始终落在锚点所在的置顶/普通区域内。
+fn group_preview_order(
+    emojis: &[Emoji],
+    cell_layout: &[(usize, Rect)],
+    anchor_id: i64,
+    group: &[i64],
+    drag_rect: Rect,
+) -> Option<(Vec<i64>, usize)> {
+    let total = emojis.len();
+    let anchor = emojis.iter().find(|emoji| emoji.id == anchor_id)?;
+    let pinned = anchor.is_pinned;
+    // 拖动组按当前视图顺序排列，且只包含与锚点同置顶区域的卡片
+    let block: Vec<i64> = emojis
+        .iter()
+        .filter(|emoji| emoji.is_pinned == pinned && group.contains(&emoji.id))
+        .map(|emoji| emoji.id)
+        .collect();
+    if block.is_empty() {
+        return None;
+    }
+    let anchor_rank = block
+        .iter()
+        .position(|id| *id == anchor_id)
+        .unwrap_or(0);
+    // 锚点卡片落到的格子索引（最终位置语义）
+    let target_slot = sort_target_index(cell_layout, drag_rect, total);
+    let pinned_count = emojis.iter().take_while(|emoji| emoji.is_pinned).count();
+    let (group_lo, group_hi) = if pinned {
+        (0, pinned_count)
+    } else {
+        (pinned_count, total)
+    };
+    let max_start = group_hi.saturating_sub(block.len()).max(group_lo);
+    let start = target_slot
+        .saturating_sub(anchor_rank)
+        .clamp(group_lo, max_start);
+
+    let mut order: Vec<i64> = emojis
+        .iter()
+        .map(|emoji| emoji.id)
+        .filter(|id| !block.contains(id))
+        .collect();
+    for (offset, id) in block.iter().enumerate() {
+        order.insert((start + offset).min(order.len()), *id);
+    }
+    Some((order, start))
 }
 
 /// 框选：按网格几何计算矩形内的卡片 id（只算当前可见行范围内）。

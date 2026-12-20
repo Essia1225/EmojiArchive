@@ -190,6 +190,55 @@ pub fn repair_missing_thumbnails(conn: &Connection, base_dir: &Path) -> usize {
     repaired
 }
 
+/// 启动对账：数据库里有记录、但数据目录 `emojis/` 里原图已经不存在的条目，
+/// 删掉数据库记录（分类关联随外键级联清理）和它对应的缩略图。
+///
+/// 只检查数据库记录指向的数据目录内文件，绝不扫描或修改用户最初的导入目录；
+/// 原图还在、只是缩略图缺失的条目不动（由 `repair_missing_thumbnails` 修复）。
+/// 文件元数据读取出错（例如权限问题）时保守跳过，不误删记录。返回移除的条数。
+pub fn reconcile_missing_files(conn: &Connection, base_dir: &Path) -> usize {
+    let emojis = db::get_emojis(conn, db::EmojiScope::All, "").unwrap_or_default();
+    let mut removed = 0;
+
+    for emoji in emojis {
+        let abs = base_dir.join(&emoji.file_path);
+        match std::fs::metadata(&abs) {
+            Ok(meta) if meta.is_file() => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "[db] 启动对账：无法确认文件是否存在，跳过 {}: {err}",
+                    emoji.file_path
+                );
+                continue;
+            }
+        }
+
+        // 原图文件没了：顺手删掉缩略图（失败不影响删记录）
+        if let Some(thumb) = emoji.thumb_path.as_deref() {
+            let thumb_abs = base_dir.join(thumb);
+            if thumb_abs.exists() {
+                let _ = std::fs::remove_file(&thumb_abs);
+            }
+        }
+        match db::delete_emoji(conn, emoji.id) {
+            Ok(()) => {
+                removed += 1;
+                println!("[db] 启动对账：移除缺失文件记录 {}", emoji.file_path);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[db] 移除缺失文件记录失败 {}: {err}",
+                    emoji.file_path
+                );
+            }
+        }
+    }
+
+    removed
+}
+
 /// 导入图片到图库（复制文件 + 生成缩略图 + 写数据库）。
 ///
 /// - `category_ids`：导入后加入哪些分类（「全部」/「未分类」时传空切片）
@@ -473,6 +522,66 @@ mod tests {
         assert_eq!(second.skipped, 3);
 
         std::env::remove_var("EMOJI_ARCHIVE_DATA");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 启动对账：外部删掉数据目录里的原图后，启动时移除对应记录与缩略图；
+    /// 原图仍在的条目保持不动（即使缩略图缺失也不删记录）。
+    #[test]
+    fn reconcile_removes_records_with_missing_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-temp")
+            .join(format!("reconcile-{stamp}"));
+        std::fs::create_dir_all(root.join("emojis")).unwrap();
+        std::fs::create_dir_all(root.join("thumbs")).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::SCHEMA).unwrap();
+
+        // a：原图将被外部删除；b：原图保留、缩略图缺失
+        std::fs::write(root.join("emojis/a.gif"), b"a").unwrap();
+        std::fs::write(root.join("thumbs/a.png"), b"thumb-a").unwrap();
+        std::fs::write(root.join("emojis/b.gif"), b"b").unwrap();
+        db::insert_emoji(
+            &conn,
+            &db::NewEmoji {
+                name: "a",
+                file_path: "emojis/a.gif",
+                thumb_path: Some("thumbs/a.png"),
+                file_ext: "gif",
+                file_hash: "hash-a",
+                category_ids: &[],
+            },
+        )
+        .unwrap();
+        let b = db::insert_emoji(
+            &conn,
+            &db::NewEmoji {
+                name: "b",
+                file_path: "emojis/b.gif",
+                thumb_path: Some("thumbs/b.png"),
+                file_ext: "gif",
+                file_hash: "hash-b",
+                category_ids: &[],
+            },
+        )
+        .unwrap();
+
+        std::fs::remove_file(root.join("emojis/a.gif")).unwrap();
+        let removed = reconcile_missing_files(&conn, &root);
+        assert_eq!(removed, 1);
+        let left = db::get_emojis(&conn, db::EmojiScope::All, "").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, b);
+        assert!(
+            !root.join("thumbs/a.png").exists(),
+            "缺失原图的缩略图应一并删除"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

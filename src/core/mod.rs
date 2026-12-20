@@ -11,6 +11,7 @@ pub mod clipboard;
 pub mod config;
 pub mod db;
 pub mod export;
+pub mod fs_watch;
 pub mod file_manager;
 pub mod import;
 pub mod paste;

@@ -117,6 +117,8 @@ pub struct AppState {
     pub batch_selected: std::collections::HashSet<i64>,
     /// 排序模式正在拖动的卡片 id
     pub sort_drag: Option<i64>,
+    /// 批量拖动：本次拖动一起移动的卡片 id（按当前视图顺序；单独拖动时只有一张）
+    pub sort_drag_group: Vec<i64>,
     /// 批量框选：起点与当前框
     pub batch_box_start: Option<egui::Pos2>,
     pub batch_box_rect: Option<egui::Rect>,
@@ -223,6 +225,7 @@ impl Default for AppState {
             sidebar_targets: Vec::new(),
             batch_selected: std::collections::HashSet::new(),
             sort_drag: None,
+            sort_drag_group: Vec::new(),
             batch_box_start: None,
             batch_box_rect: None,
             search_cache: core::search::SearchCache::default(),
@@ -498,6 +501,8 @@ pub struct App {
     pub hwnd: Option<isize>,
     /// 用户从托盘菜单点了「退出」：下次关闭请求要真正退出，而不是收进托盘
     pub quit_requested: bool,
+    /// 运行时文件监听事件缓冲（后台线程写入，UI 帧轮询）
+    pub fs_events: crate::core::fs_watch::FsEvents,
 }
 
 /// 判断 eframe 保存的窗口几何是不是坏值：
@@ -556,7 +561,7 @@ impl App {
         fonts::install(&cc.egui_ctx, &font);
 
         // 初始化数据库并载入分类
-        let (conn, categories) = match db::init() {
+        let (conn, mut categories) = match db::init() {
             Ok(c) => {
                 let cats = db::get_categories(&c).unwrap_or_default();
                 (Some(c), cats)
@@ -574,9 +579,18 @@ impl App {
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
 
-        // 启动时修复缺缩略图的记录（例如 QQ 拖入、扩展名错误的动图）
         let data_dir = db::data_dir();
+        // 启动对账：数据目录 `emojis/` 里原图已被外部删除的记录，连同缩略图一起移除；
+        // 分类计数用刷新后的 categories 重建
+        let mut removed_missing = 0usize;
         if let Some(conn) = &conn {
+            removed_missing =
+                crate::core::file_manager::reconcile_missing_files(conn, &data_dir);
+            if removed_missing > 0 {
+                println!("[db] 启动对账：移除 {removed_missing} 条文件已不存在的记录");
+                categories = db::get_categories(conn).unwrap_or_default();
+            }
+            // 启动时修复缺缩略图的记录（例如 QQ 拖入、扩展名错误的动图）
             let repaired = crate::core::file_manager::repair_missing_thumbnails(conn, &data_dir);
             if repaired > 0 {
                 println!("[import] 启动修复缩略图 {repaired} 条");
@@ -672,6 +686,7 @@ impl App {
             window_raw
         };
 
+        let fs_events = crate::core::fs_watch::FsEvents::new();
         let mut app = Self {
             state,
             conn,
@@ -689,9 +704,21 @@ impl App {
             hotkey_ok: false,
             hwnd: None,
             quit_requested: false,
+            fs_events,
         };
+        // 运行时监听数据目录 emojis/ 的删除 / 移出事件（启动对账兜底关着软件时的删除）
+        if app.conn.is_some() {
+            crate::core::fs_watch::spawn_watcher(
+                app.state.data_dir.join("emojis"),
+                app.fs_events.clone(),
+                cc.egui_ctx.clone(),
+            );
+        }
         // 首屏就要显示「全部 / 未分类」的计数，这里先按库里的真实数据算一遍
         app.reload_categories();
+        if removed_missing > 0 {
+            app.toast(format!("已移除 {removed_missing} 张文件缺失的图片"));
+        }
         app
     }
 
@@ -713,6 +740,72 @@ impl App {
         }
         self.saved_ui = current;
         self.ui_dirty_since = None;
+    }
+
+    /// 运行时文件监听：数据目录 `emojis/` 里有文件被删除 / 移出 / 改名时，
+    /// 立刻做一次缺失对账（与启动时的 reconcile_missing_files 共用清理逻辑），
+    /// 并清掉选择 / 拖动 / 对话框 / 撤销栈里对已删卡片的残留引用。
+    fn poll_fs_events(&mut self) {
+        let removed = self.fs_events.take_removed();
+        if removed.is_empty() {
+            return;
+        }
+        let removed_count = {
+            let Some(conn) = self.conn.as_ref() else {
+                return;
+            };
+            crate::core::file_manager::reconcile_missing_files(conn, &self.state.data_dir)
+        };
+        if removed_count == 0 {
+            return;
+        }
+        // 全库中还在的 id：用于清理各种界面状态里对已删卡片的引用
+        let alive: std::collections::HashSet<i64> = {
+            let Some(conn) = self.conn.as_ref() else {
+                return;
+            };
+            db::get_emojis(conn, db::EmojiScope::All, "")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|emoji| emoji.id)
+                .collect()
+        };
+        self.reload_categories();
+        self.reload_emojis();
+        self.state.batch_selected.retain(|id| alive.contains(id));
+        if self
+            .state
+            .sort_drag
+            .is_some_and(|id| !alive.contains(&id))
+        {
+            self.state.sort_drag = None;
+            self.state.sort_drag_group.clear();
+        }
+        if self
+            .state
+            .drag
+            .as_ref()
+            .is_some_and(|dragged| !alive.contains(&dragged.id))
+        {
+            self.state.drag = None;
+        }
+        if let Some(dialog) = self.state.rename_dialog.as_mut() {
+            dialog.items.retain(|item| alive.contains(&item.id));
+            if dialog.items.is_empty() {
+                self.state.rename_dialog = None;
+            }
+        }
+        if let Some(dialog) = self.state.delete_dialog.as_mut() {
+            dialog.ids.retain(|id| alive.contains(id));
+            if dialog.ids.is_empty() {
+                self.state.delete_dialog = None;
+            }
+        }
+        for undo in &mut self.state.undo_stack {
+            undo.before.retain(|(id, _)| alive.contains(id));
+        }
+        self.state.undo_stack.retain(|undo| !undo.before.is_empty());
+        self.toast(format!("已移除 {removed_count} 张文件缺失的图片"));
     }
 
     /// 便签防抖落库：内容稳定 0.5s 后写进 notes 表；图钉选择变了立即写。
@@ -1272,10 +1365,13 @@ impl App {
     /// - 落在具体分类 = **加入**该分类（多分类语义，不是移动）；
     /// - 落在「未分类」= 从「当前正在浏览的分类」移出；
     ///   如果当前不在某个分类视图里（全部 / 未分类 / 历史），就移出全部分类。
-    fn drop_to_category(&mut self, id: i64, target: ui::sidebar::DropTarget) {
+    fn drop_to_category(&mut self, ids: &[i64], target: ui::sidebar::DropTarget) {
+        if ids.is_empty() {
+            return;
+        }
         match target {
             ui::sidebar::DropTarget::Category(category_id) => {
-                self.add_to_category(&[id], category_id);
+                self.add_to_category(ids, category_id);
             }
             ui::sidebar::DropTarget::Uncategorized => {
                 let current = match self.state.selected {
@@ -1283,16 +1379,22 @@ impl App {
                     _ => None,
                 };
                 match current {
-                    Some(cid) => self.remove_from_category(&[id], cid),
+                    Some(cid) => self.remove_from_category(ids, cid),
                     None => {
-                        self.push_category_undo(&[id]);
-                        let result = self
-                            .conn
-                            .as_ref()
-                            .map(|conn| db::clear_emoji_categories(conn, id));
+                        self.push_category_undo(ids);
+                        let result = self.conn.as_ref().map(|conn| -> rusqlite::Result<()> {
+                            for id in ids {
+                                db::clear_emoji_categories(conn, *id)?;
+                            }
+                            Ok(())
+                        });
                         match result {
                             Some(Ok(())) => {
-                                self.toast("已移出全部分类".to_owned());
+                                self.toast(if ids.len() > 1 {
+                                    format!("已把 {} 张移出全部分类", ids.len())
+                                } else {
+                                    "已移出全部分类".to_owned()
+                                });
                                 self.reload_categories();
                                 self.reload_emojis();
                             }
@@ -1391,30 +1493,53 @@ impl App {
         }
     }
 
-    /// 排序模式松手：把卡片移到目标插入位置，保存新的 sort_order。
-    fn reorder_emoji(&mut self, id: i64, target: usize) {
+    /// 排序模式松手：把一组卡片（保持相对顺序）移到目标起始位置，保存新的 sort_order。
+    /// `ids` 是要移动的卡片（按视图顺序）；`start` 是移除它们后、最终顺序里的起始索引。
+    fn reorder_emojis(&mut self, ids: &[i64], start: usize) {
+        if ids.is_empty() {
+            return;
+        }
         // 在当前视图（可能是分类或搜索结果）里算出新顺序
         let view = self.state.emojis.clone();
-        let Some(pos) = view.iter().position(|emoji| emoji.id == id) else {
+        let mut block: Vec<i64> = view
+            .iter()
+            .filter(|emoji| ids.contains(&emoji.id))
+            .map(|emoji| emoji.id)
+            .collect();
+        let Some(first) = block
+            .first()
+            .and_then(|id| view.iter().find(|emoji| emoji.id == *id).map(|e| e.is_pinned))
+        else {
             return;
         };
-        let pinned = view[pos].is_pinned;
-        // 置顶区与普通区互不越界：目标插入位置限制在同类区间内
-        let start = view.iter().position(|e| e.is_pinned == pinned).unwrap_or(0);
-        let end = view
-            .iter()
-            .rposition(|e| e.is_pinned == pinned)
-            .map(|index| index + 1)
-            .unwrap_or(view.len());
-        let target = target.clamp(start, end);
+        // 置顶区与普通区互不越界：拖动组必须与锚点同一置顶区域（grid 已过滤，这里兜底）
+        block.retain(|id| {
+            view.iter()
+                .find(|emoji| emoji.id == *id)
+                .map(|emoji| emoji.is_pinned == first)
+                .unwrap_or(false)
+        });
+        if block.is_empty() {
+            return;
+        }
+        let pinned_count = view.iter().take_while(|e| e.is_pinned).count();
+        let (group_lo, group_hi) = if first {
+            (0, pinned_count)
+        } else {
+            (pinned_count, view.len())
+        };
+        let max_start = group_hi.saturating_sub(block.len()).max(group_lo);
+        let start = start.clamp(group_lo, max_start);
 
         let mut view_list = view.clone();
-        let moved = view_list.remove(pos);
-        // target 是「移除后的最终索引」语义（拖动中的让位与松手落位共用同一规则），
-        // 这里直接 insert，不能再做 ±1 调整，否则会差一位。
-        view_list.insert(target.min(view_list.len()), moved);
+        view_list.retain(|emoji| !block.contains(&emoji.id));
+        for (offset, id) in block.iter().enumerate() {
+            if let Some(emoji) = view.iter().find(|emoji| emoji.id == *id) {
+                view_list.insert((start + offset).min(view_list.len()), emoji.clone());
+            }
+        }
 
-        // 数据库只有全库一个 sort_order：把移动项插到「全库序列」里对应邻居的位置，
+        // 数据库只有全库一个 sort_order：把移动项整组插到「全库序列」里对应邻居的位置，
         // 这样在分类/搜索过滤视图里排序也不会打乱其他分类的顺序。
         let result = {
             let Some(conn) = self.conn.as_ref() else {
@@ -1429,26 +1554,24 @@ impl App {
                 }
             };
             let mut global: Vec<i64> = all.iter().map(|e| e.id).collect();
-            let Some(gpos) = global.iter().position(|x| *x == id) else {
-                return;
-            };
-            global.remove(gpos);
+            global.retain(|id| !block.contains(id));
 
-            let new_index = view_list.iter().position(|e| e.id == id).unwrap_or(0);
-            let insert_global = if new_index == 0 {
+            let insert_global = if start == 0 {
                 view_list
-                    .get(1)
+                    .get(block.len())
                     .and_then(|e| global.iter().position(|x| *x == e.id))
                     .unwrap_or(0)
             } else {
                 view_list
-                    .get(new_index - 1)
+                    .get(start - 1)
                     .and_then(|e| global.iter().position(|x| *x == e.id))
                     .map(|p| p + 1)
                     .unwrap_or(global.len())
             };
             let insert_global = insert_global.min(global.len());
-            global.insert(insert_global, id);
+            for (offset, id) in block.iter().enumerate() {
+                global.insert((insert_global + offset).min(global.len()), *id);
+            }
             db::set_sort_orders(conn, &global)
         };
 
@@ -1655,6 +1778,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // 运行时文件监听：原图被外部删除 / 移出时先清理记录并刷新数据，再画本帧
+        self.poll_fs_events();
         // 记录主窗口屏幕矩形：设置窗口首次打开时放在它右侧
         if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
             self.state.main_rect = Some(rect);
@@ -1911,8 +2036,8 @@ impl eframe::App for App {
             }
         }
         // 拖动卡片松手在侧栏分类行上 = 加入该分类 / 从当前分类移出
-        if let Some((id, target)) = grid_action.drop_move {
-            self.drop_to_category(id, target);
+        if let Some((ids, target)) = grid_action.drop_move {
+            self.drop_to_category(&ids, target);
         }
         // 右键「从当前分类移除」
         if let Some((ids, category_id)) = grid_action.remove_from_category {
@@ -1940,8 +2065,8 @@ impl eframe::App for App {
             }
         }
         // 排序模式：保存新的显示顺序
-        if let Some((id, target)) = grid_action.reorder {
-            self.reorder_emoji(id, target);
+        if let Some((ids, target)) = grid_action.reorder {
+            self.reorder_emojis(&ids, target);
         }
 
         // 便签页面（主区整页）：左侧便签列表 + 右侧编辑；批量/排序模式在页面里不起作用

@@ -73,7 +73,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
 
             // 模式状态提示（窄窗口隐藏，按钮选中态已能看出模式）
             if !compact {
-                if state.sort_mode {
+                if state.sort_mode && state.batch_mode {
+                    ui.label(
+                        egui::RichText::new("排序 + 批量（点击勾选 / 拖动框选，拖动已选卡片批量换位）")
+                            .color(p.accent)
+                            .strong(),
+                    );
+                } else if state.sort_mode {
                     ui.label(
                         egui::RichText::new("排序模式中（拖动换位）")
                             .color(p.accent)
@@ -102,16 +108,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                 if !ultra_narrow {
                     if theme::pill_button(ui, "排序", state.sort_mode, true, p).clicked() {
                         state.sort_mode = !state.sort_mode;
-                        if state.sort_mode {
-                            state.batch_mode = false;
-                            state.batch_selected.clear();
-                        }
                     }
                     if theme::pill_button(ui, "批量", state.batch_mode, true, p).clicked() {
                         state.batch_mode = !state.batch_mode;
-                        if state.batch_mode {
-                            state.sort_mode = false;
-                        } else {
+                        if !state.batch_mode {
                             state.batch_selected.clear();
                         }
                     }
@@ -125,10 +125,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                             .clicked()
                         {
                             state.sort_mode = !state.sort_mode;
-                            if state.sort_mode {
-                                state.batch_mode = false;
-                                state.batch_selected.clear();
-                            }
                             ui.close();
                         }
                         if ui
@@ -136,9 +132,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                             .clicked()
                         {
                             state.batch_mode = !state.batch_mode;
-                            if state.batch_mode {
-                                state.sort_mode = false;
-                            } else {
+                            if !state.batch_mode {
                                 state.batch_selected.clear();
                             }
                             ui.close();
@@ -185,16 +179,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                 // 宽窗口：完整按钮组
                 if theme::pill_button(ui, "排序", state.sort_mode, true, p).clicked() {
                     state.sort_mode = !state.sort_mode;
-                    if state.sort_mode {
-                        state.batch_mode = false;
-                        state.batch_selected.clear();
-                    }
                 }
                 if theme::pill_button(ui, "批量", state.batch_mode, true, p).clicked() {
                     state.batch_mode = !state.batch_mode;
-                    if state.batch_mode {
-                        state.sort_mode = false;
-                    } else {
+                    if !state.batch_mode {
                         state.batch_selected.clear();
                     }
                 }

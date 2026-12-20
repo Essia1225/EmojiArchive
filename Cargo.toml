@@ -38,6 +38,9 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     # 单实例检测（命名互斥体）
     "Win32_System_Threading",
+    # 运行时监听数据目录 emojis/ 的删除/移出事件（ReadDirectoryChangesW）
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     # OLE 拖放（原生拖出，默认未启用）
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
