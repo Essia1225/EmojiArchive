@@ -105,8 +105,6 @@ pub struct AppState {
     pub last_import_dir: Option<PathBuf>,
     /// 正在重命名的表情包
     pub rename_dialog: Option<ui::rename_dialog::RenameDialog>,
-    /// 重命名输入缓冲
-    pub rename_input: String,
     /// 正在删除确认的表情包
     pub delete_dialog: Option<ui::delete_dialog::DeleteDialog>,
     /// 「添加到分类」小窗正在调整分类的表情包
@@ -219,7 +217,6 @@ impl Default for AppState {
             show_names: true,
             last_import_dir: None,
             rename_dialog: None,
-            rename_input: String::new(),
             delete_dialog: None,
             move_dialog: None,
             drag: None,
@@ -1336,6 +1333,21 @@ impl App {
                     &self.state.emojis,
                 ));
             }
+            ui::batch_bar::BatchAction::Rename => {
+                // 按当前视图顺序收集选中的条目，打开多条目重命名窗口
+                let items: Vec<(i64, String)> = self
+                    .state
+                    .emojis
+                    .iter()
+                    .filter(|emoji| self.state.batch_selected.contains(&emoji.id))
+                    .map(|emoji| (emoji.id, emoji.name.clone()))
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.state.rename_dialog =
+                    Some(ui::rename_dialog::RenameDialog::from_items(items));
+            }
             ui::batch_bar::BatchAction::Pin(pinned) => {
                 let ids: Vec<i64> = self.state.batch_selected.iter().copied().collect();
                 if ids.is_empty() {
@@ -1973,23 +1985,33 @@ impl eframe::App for App {
         }
 
         // 右键「重命名」：确认后更新数据库并刷新网格
-        if let Some(ui::rename_dialog::RenameAction::Confirm(id, name)) =
+        if let Some(ui::rename_dialog::RenameAction::Confirm(changes)) =
             ui::rename_dialog::show(ui.ctx(), &mut self.state)
         {
-            let result = self
-                .conn
-                .as_ref()
-                .map(|conn| db::rename_emoji(conn, id, &name));
-            match result {
-                Some(Ok(())) => {
-                    self.toast("已重命名".to_owned());
-                    self.reload_emojis();
+            let mut ok = 0usize;
+            let mut failed = false;
+            if let Some(conn) = &self.conn {
+                for (id, name) in &changes {
+                    match db::rename_emoji(conn, *id, name) {
+                        Ok(()) => ok += 1,
+                        Err(err) => {
+                            eprintln!("[db] 重命名失败: {err}");
+                            failed = true;
+                        }
+                    }
                 }
-                Some(Err(err)) => {
-                    eprintln!("[db] 重命名失败: {err}");
-                    self.toast("重命名失败".to_owned());
-                }
-                None => {}
+            }
+            if failed {
+                self.toast("重命名失败".to_owned());
+            } else if ok > 0 {
+                self.toast(if ok == 1 {
+                    "已重命名".to_owned()
+                } else {
+                    format!("已重命名 {ok} 张")
+                });
+            }
+            if ok > 0 {
+                self.reload_emojis();
             }
         }
 
@@ -2197,6 +2219,7 @@ mod app_tests {
             hotkey: "Ctrl+Alt+E".to_owned(),
             minimize_to_tray: false,
             settings_pos: Some([320.0, 180.0]),
+            note_pos: Some([12.0, 34.0]),
         };
         let raw = serde_json::to_string(&saved).unwrap();
         db::set_setting(&conn, "ui.settings", &raw).unwrap();

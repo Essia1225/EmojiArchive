@@ -9,6 +9,8 @@ pub enum BatchAction {
     SelectAll,
     ClearAll,
     AddToCategory,
+    /// 批量重命名：打开多条目重命名窗口
+    Rename,
     /// 批量置顶 / 取消置顶（true = 置顶）
     Pin(bool),
     Delete,
@@ -49,6 +51,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<BatchAction> {
                 && has_selection
             {
                 action = Some(BatchAction::AddToCategory);
+            }
+            if theme::pill_button(ui, "批量重命名…", false, has_selection, p).clicked()
+                && has_selection
+            {
+                action = Some(BatchAction::Rename);
             }
             if theme::pill_button(ui, "置顶", false, has_selection, p).clicked() && has_selection {
                 action = Some(BatchAction::Pin(true));

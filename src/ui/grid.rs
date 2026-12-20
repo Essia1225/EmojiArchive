@@ -176,7 +176,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let browse_is_history = matches!(state.selected, crate::BrowseKey::History);
     let grid = &mut state.grid;
     let rename_dialog = &mut state.rename_dialog;
-    let rename_input = &mut state.rename_input;
     let delete_dialog = &mut state.delete_dialog;
     let move_dialog = &mut state.move_dialog;
     let drag = &mut state.drag;
@@ -682,12 +681,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         ui.close();
                     }
 
-                    if ui.button("重命名").clicked() {
-                        *rename_input = e.name.clone();
-                        *rename_dialog = Some(RenameDialog {
-                            id: e.id,
-                            name: e.name.clone(),
-                        });
+                    let rename_label = match &batch_scope {
+                        Some(ids) => format!("批量重命名（{} 张）…", ids.len()),
+                        None => "重命名".to_owned(),
+                    };
+                    if ui.button(rename_label).clicked() {
+                        // 批量模式下右键已选多张：一次打开所有选中项（按当前视图顺序）；
+                        // 否则只重命名这一张。原名称只作为输入框占位渲染。
+                        let items: Vec<(i64, String)> = match &batch_scope {
+                            Some(ids) => emojis
+                                .iter()
+                                .filter(|item| ids.contains(&item.id))
+                                .map(|item| (item.id, item.name.clone()))
+                                .collect(),
+                            None => vec![(e.id, e.name.clone())],
+                        };
+                        *rename_dialog = Some(RenameDialog::from_items(items));
                         ui.close();
                     }
 
