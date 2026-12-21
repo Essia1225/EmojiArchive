@@ -7,6 +7,8 @@
 //! - 目标可随时改，速度连续，不会重启
 //! - 稳定后返回 false，调用方据此停止 `request_repaint`
 
+use eframe::egui;
+
 /// 弹簧手感参数（质量归一化）。
 #[derive(Clone, Copy, Debug)]
 pub struct SpringParams {
@@ -15,6 +17,11 @@ pub struct SpringParams {
     /// 阻尼比 ζ：< 1 欠阻尼（会过冲回弹）；= 1 临界阻尼（最快且不过冲）。
     /// >= 1 时统一按临界阻尼计算。
     pub zeta: f32,
+    /// 判稳位移阈值：离目标不超过它、且速度也足够小时，吸附到目标并停止。
+    /// 缩放用无量纲小值（约 0.0004）；像素位置用 0.25px 左右。
+    pub eps: f32,
+    /// 判稳速度阈值（单位同 value / 秒）。
+    pub speed_eps: f32,
 }
 
 /// 一维阻尼弹簧状态。
@@ -26,10 +33,6 @@ pub struct Spring {
 
 /// 单帧最多推进 0.1s：卡顿或休眠回来时动画直接收尾，不慢慢补播。
 const MAX_DT: f32 = 0.1;
-/// 判定稳定的位移阈值（对缩放来说约 0.04%）。
-const SETTLE_EPS: f32 = 0.0004;
-/// 判定稳定的速度阈值。
-const SETTLE_SPEED: f32 = 0.02;
 
 impl Spring {
     pub const fn new(value: f32) -> Self {
@@ -39,8 +42,8 @@ impl Spring {
         }
     }
 
-    fn is_settled(&self, target: f32) -> bool {
-        (self.value - target).abs() <= SETTLE_EPS && self.velocity.abs() <= SETTLE_SPEED
+    fn is_settled(&self, target: f32, params: SpringParams) -> bool {
+        (self.value - target).abs() <= params.eps && self.velocity.abs() <= params.speed_eps
     }
 
     /// 朝 `target` 推进 `dt` 秒。返回 `true` 表示还在动、还需要下一帧重绘。
@@ -68,13 +71,40 @@ impl Spring {
                 self.velocity = decay * (v0 - omega * c * t);
             }
         }
-        if self.is_settled(target) {
+        if self.is_settled(target, params) {
             self.value = target;
             self.velocity = 0.0;
             false
         } else {
             true
         }
+    }
+}
+
+/// 二维位置弹簧（egui 坐标），用于排序让位 / 松手回位等位移画。
+#[derive(Clone, Copy, Debug)]
+pub struct SpringPos {
+    pub x: Spring,
+    pub y: Spring,
+}
+
+impl SpringPos {
+    pub fn new(pos: egui::Pos2) -> Self {
+        Self {
+            x: Spring::new(pos.x),
+            y: Spring::new(pos.y),
+        }
+    }
+
+    pub fn value(&self) -> egui::Pos2 {
+        egui::pos2(self.x.value, self.y.value)
+    }
+
+    /// 朝 `target` 推进 `dt` 秒；返回 `true` 表示还有分量在动。
+    pub fn step(&mut self, target: egui::Pos2, dt: f32, params: SpringParams) -> bool {
+        let moving_x = self.x.step(target.x, dt, params);
+        let moving_y = self.y.step(target.y, dt, params);
+        moving_x || moving_y
     }
 }
 
@@ -85,10 +115,14 @@ mod tests {
     const IN: SpringParams = SpringParams {
         omega: 34.0,
         zeta: 0.40,
+        eps: 0.0004,
+        speed_eps: 0.02,
     };
     const OUT: SpringParams = SpringParams {
         omega: 38.0,
         zeta: 1.0,
+        eps: 0.0004,
+        speed_eps: 0.02,
     };
 
     /// 以固定帧时长推进，返回 (用时, 是否还在动)。
@@ -203,5 +237,30 @@ mod tests {
         let (_, moving) = run(&mut s, 1.0, OUT, 60.0);
         assert!(!moving);
         assert_eq!(s.value, 1.0);
+    }
+
+    #[test]
+    fn position_spring_uses_pixel_tolerance_and_settles() {
+        let params = SpringParams {
+            omega: 40.0,
+            zeta: 1.0,
+            eps: 0.25,
+            speed_eps: 2.0,
+        };
+        let target = egui::pos2(120.0, 84.0);
+        let mut p = SpringPos::new(egui::pos2(0.0, 0.0));
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        loop {
+            let moving = p.step(target, dt, params);
+            t += dt;
+            if !moving || t > 2.0 {
+                break;
+            }
+        }
+        assert_eq!(p.value(), target);
+        // 临界阻尼、约四分之一秒停稳（不能像缩放那样用 0.0004 的绝对阈值）
+        assert!(t > 0.15, "settled too early: {t}s");
+        assert!(t < 0.4, "settle took {t}s");
     }
 }
