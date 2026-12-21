@@ -55,6 +55,33 @@ const SORT_SPRING: SpringParams = SpringParams {
 const SORT_HYSTERESIS: f32 = 0.10;
 /// 卡片阴影向滚动区裁剪范围外多画几像素（CentralPanel 自带 8px 内边距，够容纳描边阴影）
 const CARD_SHADOW_BLEED: f32 = 8.0;
+/// 勾选淡入 / 取消淡出时长（秒）
+const SELECT_FADE_IN: f32 = 0.15;
+const SELECT_FADE_OUT: f32 = 0.11;
+/// 选中时整卡浅色底的最大 alpha（0..255）
+const SELECT_TINT_ALPHA: f32 = 24.0;
+/// 角标弹入：欠阻尼弹簧（峰值约 1.126 → 角标比例约 1.05 后回落 1.0）
+const SELECT_POP_IN: SpringParams = SpringParams {
+    omega: 38.0,
+    zeta: 0.55,
+    eps: 0.004,
+    speed_eps: 0.05,
+};
+/// 角标收回：临界阻尼，不来回震
+const SELECT_POP_OUT: SpringParams = SpringParams {
+    omega: 44.0,
+    zeta: 1.0,
+    eps: 0.004,
+    speed_eps: 0.05,
+};
+/// 框选预选：进框 / 出框的淡入淡出时长（秒）
+const BOX_PREVIEW_IN: f32 = 0.10;
+const BOX_PREVIEW_OUT: f32 = 0.08;
+/// 预选「将选中」的底色 / 描边最大 alpha，比正式选中弱一档
+const PREVIEW_TINT_ALPHA: f32 = 12.0;
+const PREVIEW_BORDER_ALPHA: f32 = 150.0;
+/// 框选松手后，新选中的卡片从预选强度接着淡入的起始进度（避免先消失再出现）
+const SELECT_SEED_FROM_PREVIEW: f32 = 0.35;
 
 /// 动图的一帧（已缩放到显示尺寸，RgbaImage 用 Arc 共享，避免复制）
 struct AnimFrame {
@@ -133,6 +160,26 @@ pub struct GridAction {
     pub reorder: Option<(Vec<i64>, usize)>,
 }
 
+/// 单张卡片的勾选过渡状态（仅批量模式下使用）。
+#[derive(Clone, Copy, Debug)]
+struct SelectAnim {
+    /// 0..1 线性进度（选中淡入约 0.15s，取消淡出约 0.11s；两端再过 smoothstep）
+    fade: f32,
+    /// 角标弹入 / 收回弹簧（0 隐藏 → 1 到位；进入可略微过冲，取消临界阻尼收回）
+    pop: Spring,
+}
+
+impl SelectAnim {
+    /// 首次见到这张卡时直接落在目标状态（滚动进入的已选卡不重播入场动画）
+    fn settled(selected: bool) -> Self {
+        let value = if selected { 1.0 } else { 0.0 };
+        Self {
+            fade: value,
+            pop: Spring::new(value),
+        }
+    }
+}
+
 /// 网格的纹理 / 动图缓存。放在 `AppState` 里跨帧复用。
 #[derive(Default)]
 pub struct GridCache {
@@ -155,6 +202,10 @@ pub struct GridCache {
     sort_drag_slot: Option<usize>,
     /// 悬停放大动画的弹簧状态（id -> 比例 + 速度，时基推进，向 HOVER_SCALE 或 1.0 过渡）
     hover_springs: HashMap<i64, Spring>,
+    /// 批量模式勾选过渡（id -> 淡入淡出进度 + 角标弹簧）
+    select_anims: HashMap<i64, SelectAnim>,
+    /// 框选拖动中的预选权重（id -> 0..1；只在框选期间有值）
+    box_preview: HashMap<i64, f32>,
 }
 
 impl GridCache {
@@ -165,12 +216,39 @@ impl GridCache {
         self.name_cache.retain(|id, _| ids.contains(id));
         self.sort_positions.retain(|id, _| ids.contains(id));
         self.hover_springs.retain(|id, _| ids.contains(id));
+        self.select_anims.retain(|id, _| ids.contains(id));
+        self.box_preview.retain(|id, _| ids.contains(id));
         if let Some(hover) = self.hover_id {
             if !ids.contains(&hover) {
                 self.hover_id = None;
             }
         }
     }
+}
+
+/// 把 0..1 的线性进度朝目标推进一步（走完全程需 `duration_secs` 秒），返回是否还在动。
+/// 目标中途反转时从当前进度继续，不会跳回 0 或 1。
+fn approach_progress(current: &mut f32, target: f32, dt: f32, duration_secs: f32) -> bool {
+    if dt.is_finite() && dt > 0.0 && duration_secs > 0.0 {
+        let step = dt / duration_secs;
+        if *current < target {
+            *current = (*current + step).min(target);
+        } else if *current > target {
+            *current = (*current - step).max(target);
+        }
+    }
+    (*current - target).abs() > 1e-4
+}
+
+/// 0..1 线性进度 → 两端平滑的 S 曲线（淡入淡出不生硬、不过冲）。
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 给不透明颜色套一个 0..255 的透明度（egui 的 Color32 是预乘 alpha，统一走 unmultiplied 构造）。
+fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha.round().clamp(0.0, 255.0) as u8)
 }
 
 /// 主区网格。
@@ -428,6 +506,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             let mut pending_thumb = false;
             // 悬停放大动画是否还在过渡中（需要继续重绘）
             let mut hover_animating = false;
+            // 勾选过渡 / 框选预选是否还在动（需要继续重绘）
+            let mut select_animating = false;
+            let mut preview_animating = false;
 
             // 拖拽命中 / 平滑让位用的卡片布局快照（下面的循环会消费 cells）
             let cell_layout: Vec<(usize, Rect)> = cells
@@ -561,6 +642,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         cells.push(item);
                     }
                 }
+            }
+
+            // 退出批量模式就丢掉勾选 / 预选过渡状态（勾选集合本身由顶栏清空），下次进来从头开始。
+            if !batch_mode {
+                grid.select_anims.clear();
+                grid.box_preview.clear();
+            }
+            // 本帧框选矩形的快照：同一帧内每张卡用同一份；松手当帧仍按「拖动中」绘制一次，
+            // 下一帧才切到正式的勾选结果。框选结束后预选权重直接清掉（正式过渡接管）。
+            let box_snapshot = if batch_mode { *box_rect } else { None };
+            if box_snapshot.is_none() {
+                grid.box_preview.clear();
             }
 
             for (rect, resp, _idx, e) in cells {
@@ -945,27 +1038,149 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     painter.rect_filled(render_rect, radius, egui::Color32::from_black_alpha(70));
                 }
 
-                // 批量模式：选中卡片描边 + 右上角勾选标记
-                if batch_mode && batch_selected.contains(&e.id) {
-                    painter.rect_stroke(
-                        render_rect,
-                        radius,
-                        egui::Stroke::new(2.0, p.accent),
-                        egui::StrokeKind::Inside,
-                    );
-                    let badge = egui::pos2(render_rect.right() - 14.0, render_rect.top() + 14.0);
-                    painter.circle_filled(badge, 9.0, p.accent);
-                    painter.line_segment(
-                        [badge + egui::vec2(-4.0, 0.0), badge + egui::vec2(-1.0, 3.5)],
-                        egui::Stroke::new(1.6, egui::Color32::WHITE),
-                    );
-                    painter.line_segment(
-                        [badge + egui::vec2(-1.0, 3.5), badge + egui::vec2(4.5, -3.5)],
-                        egui::Stroke::new(1.6, egui::Color32::WHITE),
-                    );
+                // 批量模式：勾选过渡（描边 / 浅色底淡入淡出 + 角标弹入）+ 框选拖动中的预选态
+                if batch_mode {
+                    let selected = batch_selected.contains(&e.id);
+                    let anim = grid
+                        .select_anims
+                        .entry(e.id)
+                        .or_insert_with(|| SelectAnim::settled(selected));
+                    let target = if selected { 1.0 } else { 0.0 };
+                    let fade_time = if selected {
+                        SELECT_FADE_IN
+                    } else {
+                        SELECT_FADE_OUT
+                    };
+                    if approach_progress(&mut anim.fade, target, dt, fade_time) {
+                        select_animating = true;
+                    }
+                    let pop_params = if selected {
+                        SELECT_POP_IN
+                    } else {
+                        SELECT_POP_OUT
+                    };
+                    if anim.pop.step(target, dt, pop_params) {
+                        select_animating = true;
+                    }
+                    if !selected && anim.fade <= 0.0 {
+                        // 已经淡出干净：角标弹簧不必再为看不见的角标续帧
+                        anim.pop = Spring::new(0.0);
+                    }
+                    let k = smoothstep(anim.fade);
+                    if k > 0.002 {
+                        // 选中浅色底 → 2px 强调色描边 → 实心角标（0.6 → 1.0 带轻微过冲）
+                        painter.rect_filled(
+                            render_rect,
+                            radius,
+                            with_alpha(p.accent, SELECT_TINT_ALPHA * k),
+                        );
+                        painter.rect_stroke(
+                            render_rect,
+                            radius,
+                            egui::Stroke::new(2.0, with_alpha(p.accent, 255.0 * k)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let scale = (0.6 + 0.4 * anim.pop.value.max(0.0)).max(0.0);
+                        let badge =
+                            egui::pos2(render_rect.right() - 14.0, render_rect.top() + 14.0);
+                        painter.circle_filled(badge, 9.0 * scale, with_alpha(p.accent, 255.0 * k));
+                        let check = with_alpha(Color32::WHITE, 255.0 * k);
+                        painter.line_segment(
+                            [
+                                badge + egui::vec2(-4.0, 0.0) * scale,
+                                badge + egui::vec2(-1.0, 3.5) * scale,
+                            ],
+                            egui::Stroke::new(1.6 * scale, check),
+                        );
+                        painter.line_segment(
+                            [
+                                badge + egui::vec2(-1.0, 3.5) * scale,
+                                badge + egui::vec2(4.5, -3.5) * scale,
+                            ],
+                            egui::Stroke::new(1.6 * scale, check),
+                        );
+                    }
+
+                    // 框选预选：命中框的卡片在松手前先给一层轻提示。
+                    // 未选中 =「将选中」：浅色底 + 细描边 + 空心环（不加实心勾）；
+                    // 已选中 =「将取消」：实心勾角标盖成空心减号环。
+                    if let Some(box_now) = box_snapshot {
+                        let in_box = box_now.intersects(rect);
+                        let weight = grid.box_preview.entry(e.id).or_insert(0.0);
+                        let w_target = if in_box { 1.0 } else { 0.0 };
+                        let w_time = if in_box {
+                            BOX_PREVIEW_IN
+                        } else {
+                            BOX_PREVIEW_OUT
+                        };
+                        if approach_progress(weight, w_target, dt, w_time) {
+                            preview_animating = true;
+                        }
+                        let w = smoothstep(*weight);
+                        if w > 0.002 {
+                            let badge =
+                                egui::pos2(render_rect.right() - 14.0, render_rect.top() + 14.0);
+                            if selected {
+                                painter.circle_filled(
+                                    badge,
+                                    10.0,
+                                    with_alpha(p.card_bg, 255.0 * w),
+                                );
+                                painter.circle_stroke(
+                                    badge,
+                                    8.2,
+                                    egui::Stroke::new(1.5, with_alpha(p.accent, 210.0 * w)),
+                                );
+                                painter.line_segment(
+                                    [
+                                        badge + egui::vec2(-3.6, 0.0),
+                                        badge + egui::vec2(3.6, 0.0),
+                                    ],
+                                    egui::Stroke::new(1.8, with_alpha(p.accent, 235.0 * w)),
+                                );
+                            } else {
+                                painter.rect_filled(
+                                    render_rect,
+                                    radius,
+                                    with_alpha(p.accent, PREVIEW_TINT_ALPHA * w),
+                                );
+                                painter.rect_stroke(
+                                    render_rect,
+                                    radius,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        with_alpha(p.accent, PREVIEW_BORDER_ALPHA * w),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.circle_filled(
+                                    badge,
+                                    8.4,
+                                    with_alpha(p.card_bg, 235.0 * w),
+                                );
+                                painter.circle_stroke(
+                                    badge,
+                                    8.4,
+                                    egui::Stroke::new(1.5, with_alpha(p.accent, 215.0 * w)),
+                                );
+                            }
+                        }
+                    }
                 }
 
                 // 原生拖出（默认未启用）在这里接管拖拽。
+            }
+
+            // 框选松手：刚被预选的卡片从预选强度接着淡入正式选中（避免先消失再出现）；
+            // 原来已选中的卡片按正常淡出收回。这里只改过渡起点，切换语义仍由主程序处理。
+            if let Some(ids) = &action.box_select {
+                for id in ids {
+                    if !batch_selected.contains(id) {
+                        if let Some(anim) = grid.select_anims.get_mut(id) {
+                            anim.fade = anim.fade.max(SELECT_SEED_FROM_PREVIEW);
+                        }
+                    }
+                }
             }
 
             // 拖动松手统一兜底：不依赖被拖卡片的 `resp.drag_stopped()`。
@@ -1158,6 +1373,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 || waiting_anim
                 || grid.anim_loading.is_some()
                 || hover_animating
+                || select_animating
+                || preview_animating
             {
                 ctx.request_repaint();
             }
@@ -1735,6 +1952,49 @@ mod tests {
         assert_eq!(
             group_preview_order(&emojis, 3, &[3, 4], 0),
             Some((vec![1, 2, 3, 4], 2))
+        );
+    }
+
+    #[test]
+    fn progress_tween_is_time_based_and_retargets_continuously() {
+        let dt = 1.0 / 60.0;
+        let mut p = 0.0f32;
+        // 淡入中途：4 帧后进度 = 用时 / 淡入时长
+        for _ in 0..4 {
+            assert!(approach_progress(&mut p, 1.0, dt, SELECT_FADE_IN));
+        }
+        let mid = p;
+        assert!((mid - (4.0 / 60.0) / SELECT_FADE_IN).abs() < 1e-4);
+        // 中途反转：从当前进度继续往回走，不跳回 0 或 1
+        assert!(approach_progress(&mut p, 0.0, dt, SELECT_FADE_OUT));
+        assert!(p < mid && p > 0.0);
+        // 反向走满到 0 后报告已停；正向也最多到 1
+        let mut guard = 0;
+        while approach_progress(&mut p, 0.0, dt, SELECT_FADE_OUT) {
+            guard += 1;
+            assert!(guard < 60);
+        }
+        assert_eq!(p, 0.0);
+        guard = 0;
+        while approach_progress(&mut p, 1.0, dt, SELECT_FADE_IN) {
+            guard += 1;
+            assert!(guard < 60);
+        }
+        assert_eq!(p, 1.0);
+        assert!(!approach_progress(&mut p, 1.0, dt, SELECT_FADE_IN));
+    }
+
+    #[test]
+    fn smoothstep_and_alpha_are_bounded() {
+        assert_eq!(smoothstep(0.0), 0.0);
+        assert!((smoothstep(0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(smoothstep(1.0), 1.0);
+        assert_eq!(smoothstep(-1.0), 0.0);
+        assert_eq!(smoothstep(2.0), 1.0);
+        assert_eq!(with_alpha(egui::Color32::WHITE, 0.0).a(), 0);
+        assert_eq!(
+            with_alpha(egui::Color32::WHITE, 999.0),
+            egui::Color32::WHITE
         );
     }
 }
