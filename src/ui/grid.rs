@@ -14,6 +14,7 @@ use egui::{Color32, Rect, Sense};
 
 use crate::core::db::Emoji;
 use crate::core::file_manager;
+use crate::ui::motion::{Spring, SpringParams};
 use crate::ui::rename_dialog::RenameDialog;
 use crate::ui::sidebar::DropTarget;
 use crate::{theme, AppState};
@@ -28,6 +29,18 @@ const HOVER_DELAY: f64 = 0.12;
 const TEXTURE_BUDGET: usize = 6;
 /// 悬停时卡片放大比例（整卡等比放大，带过渡动画）
 const HOVER_SCALE: f32 = 1.04;
+/// 悬停进入：欠阻尼弹簧，约 1.050 的小幅过冲后回落到 1.04
+const HOVER_IN: SpringParams = SpringParams {
+    omega: 34.0,
+    zeta: 0.40,
+};
+/// 悬停移开：临界阻尼，直接收回 1.0，不来回震
+const HOVER_OUT: SpringParams = SpringParams {
+    omega: 38.0,
+    zeta: 1.0,
+};
+/// 卡片阴影向滚动区裁剪范围外多画几像素（CentralPanel 自带 8px 内边距，够容纳描边阴影）
+const CARD_SHADOW_BLEED: f32 = 8.0;
 
 /// 动图的一帧（已缩放到显示尺寸，RgbaImage 用 Arc 共享，避免复制）
 struct AnimFrame {
@@ -124,8 +137,8 @@ pub struct GridCache {
     anim_rx: Option<std::sync::mpsc::Receiver<(i64, DecodedAnim)>>,
     /// 排序拖动中的卡片渲染位置（id -> 当前中心点），用于平滑让位
     sort_positions: HashMap<i64, egui::Pos2>,
-    /// 悬停放大动画的当前比例（id -> scale，向 HOVER_SCALE 或 1.0 过渡）
-    hover_scale: HashMap<i64, f32>,
+    /// 悬停放大动画的弹簧状态（id -> 比例 + 速度，时基推进，向 HOVER_SCALE 或 1.0 过渡）
+    hover_springs: HashMap<i64, Spring>,
 }
 
 impl GridCache {
@@ -135,7 +148,7 @@ impl GridCache {
         self.anims.retain(|id, _| ids.contains(id));
         self.name_cache.retain(|id, _| ids.contains(id));
         self.sort_positions.retain(|id, _| ids.contains(id));
-        self.hover_scale.retain(|id, _| ids.contains(id));
+        self.hover_springs.retain(|id, _| ids.contains(id));
         if let Some(hover) = self.hover_id {
             if !ids.contains(&hover) {
                 self.hover_id = None;
@@ -152,9 +165,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
+    let dt = ctx.input(|i| i.stable_dt);
 
     if state.emojis.is_empty() {
-        egui::CentralPanel::default().show(ui, |ui| empty_state(ui, p));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).fill(p.canvas))
+            .show(ui, |ui| empty_state(ui, p));
         return GridAction::default();
     }
 
@@ -188,6 +204,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let grab_offset = &mut state.grid_grab_offset;
 
     egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).fill(p.canvas))
         .show(ui, |ui| {
             // 拖放命中测试与跟随提示用（拖拽时指针可能已离开卡片）
             let pointer = ctx.pointer_interact_pos();
@@ -383,6 +400,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 base_painter.with_clip_rect(clip)
             } else {
                 base_painter
+            };
+            // 阴影单独用略微放宽的裁剪：滚动区会裁掉卡片外缘的柔和阴影，
+            // 而 CentralPanel 的 8px 内边距正好是留给它的空间（不会压到顶栏 / 侧栏）。
+            let shadow_painter = match content_clip {
+                Some(clip) => ui.painter().with_clip_rect(clip.expand(CARD_SHADOW_BLEED)),
+                None => ui.painter().clone(),
             };
 
             let mut budget = TEXTURE_BUDGET;
@@ -627,30 +650,60 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     rect
                 };
 
-                // 悬停放大：向目标比例平滑过渡（排序拖动时不缩放）
+                // 悬停放大：时基弹簧，进入轻微过冲后回落，移开临界阻尼收回（排序拖动时不缩放）
                 let target_scale = if hovered_this && !sort_mode {
                     HOVER_SCALE
                 } else {
                     1.0
                 };
                 let scale_now = {
-                    let current = grid.hover_scale.entry(e.id).or_insert(1.0);
-                    *current += (target_scale - *current) * 0.25;
-                    if (*current - target_scale).abs() > 0.001 {
+                    let spring = grid
+                        .hover_springs
+                        .entry(e.id)
+                        .or_insert_with(|| Spring::new(1.0));
+                    let params = if target_scale > 1.0 { HOVER_IN } else { HOVER_OUT };
+                    if spring.step(target_scale, dt, params) {
                         hover_animating = true;
                     }
-                    *current
+                    spring.value
                 };
                 let render_rect =
                     Rect::from_center_size(base_rect.center(), base_rect.size() * scale_now);
 
-                // 卡片背景：悬停时混入一点强调色（整块高亮，不画边框）
+                // 卡片背景：悬停时混入一点强调色
                 let bg = if hovered_this {
-                    theme::blend(p.bg_card, p.accent, 0.16)
+                    theme::blend(p.card_bg, p.accent, p.card_hover_tint)
                 } else {
-                    p.bg_card
+                    p.card_bg
                 };
+                // 浅色层次：先画阴影再画卡片；深色 / 樱花的 token 是 Shadow::NONE，
+                // 不产生任何绘制（与之前完全一致）。只给完整落在可视区内的卡片画，
+                // 避免滚动时半个卡片的阴影从滚动区上方漏出来。
+                let shadow = if hovered_this {
+                    p.card_shadow_hover
+                } else {
+                    p.card_shadow
+                };
+                if shadow.color.a() > 0
+                    && content_clip.map_or(true, |clip| clip.contains_rect(base_rect))
+                {
+                    shadow_painter.add(shadow.as_shape(render_rect, radius));
+                }
                 painter.rect_filled(render_rect, radius, bg);
+                // 常驻 / 悬停描边（只描 1px，选中时的 2px 强调色描边仍由下面覆盖）
+                let border = if hovered_this {
+                    p.card_border_hover
+                } else {
+                    p.card_border
+                };
+                if border.a() > 0 {
+                    painter.rect_stroke(
+                        render_rect,
+                        radius,
+                        egui::Stroke::new(1.0, border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 // 图片区域（卡片内留 6px 边距，下方留名称行；随放大比例一起缩放）
                 let img_margin = 6.0 * scale_now;
@@ -952,9 +1005,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             card,
                             radius,
                             egui::Color32::from_rgba_unmultiplied(
-                                p.bg_card.r(),
-                                p.bg_card.g(),
-                                p.bg_card.b(),
+                                p.card_bg.r(),
+                                p.card_bg.g(),
+                                p.card_bg.b(),
                                 120,
                             ),
                         );

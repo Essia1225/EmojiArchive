@@ -29,6 +29,20 @@ pub struct Palette {
     pub bg_selected: Color32,
     /// 文本选中底色（框选文字时）
     pub selection: Color32,
+    /// 主区（网格）画布底色；深色 / 樱花与 bg_panel 相同
+    pub canvas: Color32,
+    /// 网格卡片专用底色（控件仍用 bg_card，两者分开以免改卡片连带改控件）
+    pub card_bg: Color32,
+    /// 卡片悬停时向 accent 混色的比例
+    pub card_hover_tint: f32,
+    /// 卡片常驻描边（透明 = 不描边）
+    pub card_border: Color32,
+    /// 卡片悬停描边
+    pub card_border_hover: Color32,
+    /// 卡片静止阴影（Shadow::NONE = 不画）
+    pub card_shadow: egui::Shadow,
+    /// 卡片悬停 / 抬升阴影
+    pub card_shadow_hover: egui::Shadow,
 }
 
 // ---------------- 预设 ----------------
@@ -51,6 +65,13 @@ pub const DARK: Palette = Palette {
     bg_hover: Color32::from_rgb(86, 101, 128),
     bg_selected: Color32::from_rgb(107, 122, 153),
     selection: Color32::from_rgb(75, 85, 99),
+    canvas: Color32::from_rgb(31, 31, 35),
+    card_bg: Color32::from_rgb(39, 39, 42),
+    card_hover_tint: 0.16,
+    card_border: Color32::TRANSPARENT,
+    card_border_hover: Color32::TRANSPARENT,
+    card_shadow: egui::Shadow::NONE,
+    card_shadow_hover: egui::Shadow::NONE,
 };
 
 /// 浅色：白底 + 蓝灰，适合白天或喜欢清爽的
@@ -72,6 +93,26 @@ pub const LIGHT: Palette = Palette {
     bg_hover: Color32::from_rgb(223, 228, 236),
     bg_selected: Color32::from_rgb(198, 210, 230),
     selection: Color32::from_rgb(186, 198, 218),
+    // 浅色层次：侧栏 / 控件仍是 bg_panel，主区画布略提亮，卡片纯白浮起。
+    canvas: Color32::from_rgb(245, 245, 247),
+    card_bg: Color32::from_rgb(255, 255, 255),
+    card_hover_tint: 0.05,
+    card_border: Color32::from_rgb(228, 228, 231),
+    // ≈ blend(#E4E4E7, accent #3B82F6, 0.35)
+    card_border_hover: Color32::from_rgb(169, 194, 236),
+    // 静止贴地 / 悬停抬升两档阴影；用带蓝的墨色而不是纯黑
+    card_shadow: egui::Shadow {
+        offset: [0, 1],
+        blur: 3,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied_const(24, 24, 27, 20),
+    },
+    card_shadow_hover: egui::Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied_const(24, 24, 27, 38),
+    },
 };
 
 /// 樱花：深紫黑底 + 粉色强调（二次元向）
@@ -92,6 +133,13 @@ pub const SAKURA: Palette = Palette {
     bg_hover: Color32::from_rgb(74, 51, 72),
     bg_selected: Color32::from_rgb(93, 63, 90),
     selection: Color32::from_rgb(74, 51, 72),
+    canvas: Color32::from_rgb(36, 27, 36),
+    card_bg: Color32::from_rgb(46, 34, 46),
+    card_hover_tint: 0.16,
+    card_border: Color32::TRANSPARENT,
+    card_border_hover: Color32::TRANSPARENT,
+    card_shadow: egui::Shadow::NONE,
+    card_shadow_hover: egui::Shadow::NONE,
 };
 
 /// 所有预设（顺序即切换顺序）
@@ -395,5 +443,34 @@ pub fn paint_list_item(
             egui::FontId::proportional(13.0),
             text_color,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_cards_get_dedicated_raised_tokens() {
+        // 浅色：卡片比画布亮，且只有卡片这一层加了描边和阴影
+        assert!(LIGHT.card_bg.r() > LIGHT.canvas.r());
+        assert!(LIGHT.card_border.a() > 0);
+        assert!(LIGHT.card_shadow.color.a() > 0);
+        assert!(LIGHT.card_shadow_hover.color.a() > LIGHT.card_shadow.color.a());
+        // 卡片专用底色不能直接复用 bg_card，否则会连带改掉控件底色
+        assert_ne!(LIGHT.card_bg, LIGHT.bg_card);
+    }
+
+    #[test]
+    fn darker_themes_keep_flat_cards() {
+        for p in [&DARK, &SAKURA] {
+            assert_eq!(p.card_bg, p.bg_card);
+            assert_eq!(p.canvas, p.bg_panel);
+            assert_eq!(p.card_hover_tint, 0.16);
+            assert_eq!(p.card_border.a(), 0);
+            assert_eq!(p.card_border_hover.a(), 0);
+            assert_eq!(p.card_shadow, egui::Shadow::NONE);
+            assert_eq!(p.card_shadow_hover, egui::Shadow::NONE);
+        }
     }
 }
