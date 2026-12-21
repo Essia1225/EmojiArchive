@@ -147,8 +147,8 @@ pub struct AppState {
     pub category_drop_index: Option<usize>,
     /// 网格拖动时按下点相对卡片中心的偏移（让被拖卡片跟随抓取点，不跳到指针中心）
     pub grid_grab_offset: egui::Vec2,
-    /// 分类行拖动排序时的动画偏移（id -> 当前 y 偏移），用于其他行平滑让位
-    pub category_offsets: std::collections::HashMap<i64, f32>,
+    /// 分类行拖动排序时的动画偏移（id -> 位置弹簧，当前 y 偏移 + 速度），用于让位与松手回位
+    pub category_offsets: std::collections::HashMap<i64, crate::ui::motion::Spring>,
     /// 侧栏宽度占窗口宽度的比例（默认 0.2 ≈ 1:4，可拖分隔线调整）
     pub sidebar_ratio: f32,
     /// Ctrl+Z 撤销栈：只记录「分类归属变更」（内存中，重启清空，最多 50 步）

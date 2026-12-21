@@ -1,7 +1,16 @@
 use eframe::egui;
 
 use crate::ui::category_dialog::CategoryDialog;
+use crate::ui::motion::{Spring, SpringParams};
 use crate::{theme, AppState, BrowseKey};
+
+/// 分类让位 / 松手回位：与主网格排序同一套手感（临界阻尼、不回弹；约 0.22s 停稳）
+const CATEGORY_SPRING: SpringParams = SpringParams {
+    omega: 40.0,
+    zeta: 1.0,
+    eps: 0.25,
+    speed_eps: 2.0,
+};
 
 /// 拖放落点（侧栏分类行）。「全部」不是分类，不参与拖放。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +28,7 @@ pub enum DropTarget {
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
     let p_owned = state.palette_display;
     let p = &p_owned;
+    let dt = ui.ctx().input(|i| i.stable_dt);
     let mut reorder_request: Option<Vec<i64>> = None;
     // 主区正显示便签页面时，表情浏览项（全部/未分类/历史/分类）不高亮
     let on_note_page = state.show_note_page;
@@ -248,7 +258,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                     }
                     let target = state.category_drop_index;
 
-                    // 平滑让位：除被拖行外，落在「被让开的区间」里的行整体移位
+                    // 平滑让位：除被拖行外，落在「被让开的区间」里的行整体移位。
+                    // 用时基弹簧推进（与主网格排序同一套参数）：目标中途反转保留速度；
+                    // 松手后目标全变 0，各行从旧位置滑回重载后的新槽位（不再每帧 lerp）。
                     for (idx, _rect, _resp) in &laid {
                         let id = categories[*idx].id;
                         let mut goal = 0.0;
@@ -261,12 +273,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                                 }
                             }
                         }
-                        let cur = state.category_offsets.get(&id).copied().unwrap_or(0.0);
-                        let next = cur + (goal - cur) * 0.35;
-                        if (goal - next).abs() < 0.4 {
-                            state.category_offsets.insert(id, goal);
-                        } else {
-                            state.category_offsets.insert(id, next);
+                        let spring = state
+                            .category_offsets
+                            .entry(id)
+                            .or_insert_with(|| Spring::new(0.0));
+                        if spring.step(goal, dt, CATEGORY_SPRING) {
                             ui.ctx().request_repaint();
                         }
                     }
@@ -277,7 +288,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                         if Some(category.id) == drag_id {
                             continue;
                         }
-                        let offset = state.category_offsets.get(&category.id).copied().unwrap_or(0.0);
+                        let offset = state
+                            .category_offsets
+                            .get(&category.id)
+                            .map(|spring| spring.value)
+                            .unwrap_or(0.0);
                         let draw_rect = rect.translate(egui::vec2(0.0, offset));
                         // 悬停高亮：按「绘制后的位置」判断指针（拖动排序时不亮，避免干扰）
                         let hover_pos = ui.ctx().pointer_hover_pos();
@@ -411,4 +426,51 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
     });
 
     reorder_request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_offset_spring_gives_way_then_settles_without_overshoot() {
+        let step = 34.0;
+        let dt = 1.0 / 60.0;
+        let mut s = Spring::new(0.0);
+        let mut t = 0.0f32;
+        // 让位途中：只朝 +step 单调靠近，不越过目标
+        while t < 0.06 {
+            assert!(s.step(step, dt, CATEGORY_SPRING));
+            t += dt;
+            assert!(s.value > 0.0 && s.value <= step + 1e-3);
+        }
+        // 目标中途反转（拖出去又拖回来）：保留当前值与速度，不瞬移
+        let before = s.value;
+        assert!(s.step(0.0, dt, CATEGORY_SPRING));
+        assert!((s.value - before).abs() < 10.0, "jumped from {before} to {}", s.value);
+        // 最终精确回到 0，且过程中不越过 0（临界阻尼不回弹）
+        let mut min = f32::MAX;
+        let mut guard = 0;
+        while s.step(0.0, dt, CATEGORY_SPRING) {
+            guard += 1;
+            min = min.min(s.value);
+            assert!(guard < 120);
+        }
+        assert_eq!(s.value, 0.0);
+        assert_eq!(s.velocity, 0.0);
+        assert!(min >= -1e-4);
+    }
+
+    #[test]
+    fn category_offset_spring_reaches_its_slot_in_about_a_fifth_of_a_second() {
+        let mut s = Spring::new(0.0);
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0f32;
+        while s.step(34.0, dt, CATEGORY_SPRING) {
+            t += dt;
+            assert!(t < 1.0);
+        }
+        assert_eq!(s.value, 34.0);
+        assert!(t > 0.1 && t < 0.4, "settle took {t}s");
+    }
 }
