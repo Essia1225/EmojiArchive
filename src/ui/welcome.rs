@@ -71,6 +71,7 @@ fn item(ui: &mut egui::Ui, p: &theme::Palette, label: &str, parts: &[Part]) {
 /// 绘制欢迎窗；返回 true 表示用户这一帧点了「开始使用」或关掉了窗口。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
     if !state.show_welcome {
+        state.dialog_fx.forget("welcome");
         return false;
     }
     // 文案每次打开时读一份（改完 welcome.txt 不用重启也能看到，代价可忽略）
@@ -88,6 +89,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
     let screen = ctx.viewport_rect();
     let mut open = true;
     let mut start = false;
+    let enter = state.dialog_fx.progress(ctx, "welcome");
 
     egui::Window::new("欢迎使用 Emoji Archive")
         .open(&mut open)
@@ -100,6 +102,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
         .max_height((screen.height() - 60.0).max(240.0))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| {
             egui::ScrollArea::vertical()
                 .max_height((screen.height() - 190.0).max(180.0))
                 .auto_shrink([false, true])
@@ -153,10 +156,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
                         }
                     });
                 });
+            });
         });
 
     if start || !open {
         state.show_welcome = false;
+        state.dialog_fx.forget("welcome");
         return true;
     }
     false

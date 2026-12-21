@@ -1,7 +1,7 @@
 use eframe::egui;
 
 use crate::ui::category_dialog::CategoryDialog;
-use crate::ui::motion::{Spring, SpringParams};
+use crate::ui::motion::{Spring, SpringParams, SpringPos};
 use crate::{theme, AppState, BrowseKey};
 
 /// 分类让位 / 松手回位：与主网格排序同一套手感（临界阻尼、不回弹；约 0.22s 停稳）
@@ -11,6 +11,75 @@ const CATEGORY_SPRING: SpringParams = SpringParams {
     eps: 0.25,
     speed_eps: 2.0,
 };
+
+/// 选中高亮块滑动：与排序 / 分类让位同一套手感（临界阻尼、不回弹、约 0.22s）
+const HIGHLIGHT_SPRING: SpringParams = SpringParams {
+    omega: 40.0,
+    zeta: 1.0,
+    eps: 0.25,
+    speed_eps: 2.0,
+};
+
+/// 选中高亮的身份：「全部 / 未分类 / 历史 / 便签页面 / 某个分类」。
+/// 身份变了 = 滑过去；身份没变但矩形变了 = 滚动 / 缩放 / 让位，直接吸附不拖尾。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HighlightKey {
+    All,
+    Uncategorized,
+    History,
+    NotePage,
+    Category(i64),
+}
+
+/// 侧栏选中高亮滑块的跨帧状态（放在 `AppState.sidebar_hl`）。
+#[derive(Default)]
+pub struct SidebarHighlight {
+    key: Option<HighlightKey>,
+    target: Option<egui::Pos2>,
+    pos: Option<SpringPos>,
+}
+
+impl SidebarHighlight {
+    /// 用本帧选中行的身份与矩形推进一帧，返回 `(高亮块矩形, 是否还在滑动)`。
+    /// - 换了选中项：从当前视觉位置出发、临界阻尼滑向新行（不跳）；
+    /// - 同一选中项的矩形变了（滚轮滚动 / 窗口缩放 / 分类让位）：直接吸附，不拖尾；
+    /// - 首次出现：直接落在目标行上，不播入场。
+    fn update(&mut self, key: HighlightKey, rect: egui::Rect, dt: f32) -> (egui::Rect, bool) {
+        let center = rect.center();
+        let key_changed = self.key != Some(key);
+        let moved = self
+            .target
+            .is_some_and(|target| (target - center).length_sq() > 0.01);
+        if key_changed {
+            self.key = Some(key);
+            let spring = self.pos.get_or_insert_with(|| SpringPos::new(center));
+            let moving = spring.step(center, dt, HIGHLIGHT_SPRING);
+            self.target = Some(center);
+            return (
+                egui::Rect::from_center_size(spring.value(), rect.size()),
+                moving,
+            );
+        }
+        if moved {
+            self.target = Some(center);
+            self.pos = Some(SpringPos::new(center));
+            return (rect, false);
+        }
+        let spring = self.pos.get_or_insert_with(|| SpringPos::new(center));
+        let moving = spring.step(center, dt, HIGHLIGHT_SPRING);
+        (
+            egui::Rect::from_center_size(spring.value(), rect.size()),
+            moving,
+        )
+    }
+
+    /// 不显示（正在拖分类 / 没有选中行）：清掉状态，下次出现直接落在目标行上。
+    fn hide(&mut self) {
+        self.key = None;
+        self.target = None;
+        self.pos = None;
+    }
+}
 
 /// 拖放落点（侧栏分类行）。「全部」不是分类，不参与拖放。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,9 +139,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
+        // 选中底色的占位：整个侧栏只有一个「滑块」形状，放在所有行下面（先占形状序号，
+        // 等分类列表也布局完、知道选中行本帧矩形与裁剪区之后再填内容）。
+        let highlight_slot = ui.painter().add(egui::Shape::Noop);
+        // 各固定行本帧的矩形（本帧点击会改 state.selected / show_note_page，
+        // 所以在全部行都交互完之后，再按「最新选中状态」挑目标行，点击当帧就能开始滑）
+
         ui.add_space(theme::SPACE_SM);
 
-        if theme::list_item(
+        let resp = theme::list_item_flat(
             ui,
             "▤  全部",
             Some(state.total_count),
@@ -80,14 +155,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             false,
             false,
             p,
-        )
-        .clicked()
-        {
+        );
+        let all_rect = Some(resp.rect);
+        if resp.clicked() {
             state.selected = BrowseKey::All;
             state.show_note_page = false;
         }
 
-        let resp = theme::list_item(
+        let resp = theme::list_item_flat(
             ui,
             "▢  未分类",
             Some(state.uncategorized_count),
@@ -96,6 +171,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             false,
             p,
         );
+        let uncategorized_rect = Some(resp.rect);
         if resp.clicked() {
             state.selected = BrowseKey::Uncategorized;
             state.show_note_page = false;
@@ -105,7 +181,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             .push((DropTarget::Uncategorized, resp.rect));
 
         // 历史：最近复制过的 50 张（不是真实分类，不参与拖放）
-        if theme::list_item(
+        let resp = theme::list_item_flat(
             ui,
             "历史",
             None,
@@ -113,15 +189,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             false,
             false,
             p,
-        )
-        .clicked()
-        {
+        );
+        let history_rect = Some(resp.rect);
+        if resp.clicked() {
             state.selected = BrowseKey::History;
             state.show_note_page = false;
         }
 
         // 便签页面：主区整页的多条便签管理（置顶便签开关在顶栏工具组）
-        if theme::list_item(
+        let resp = theme::list_item_flat(
             ui,
             "便签页面",
             Some(state.notes.len() as i64),
@@ -129,9 +205,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
             false,
             false,
             p,
-        )
-        .clicked()
-        {
+        );
+        let note_rect = Some(resp.rect);
+        if resp.clicked() {
             state.show_note_page = true;
             state.batch_mode = false;
             state.sort_mode = false;
@@ -144,6 +220,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
 
         // 分类列表（从数据库加载）。clone 一份避免与后面的可变借用冲突。
         let categories = state.categories.clone();
+        // 分类列表的裁剪区（选中高亮落在分类行上时，滑块也要被它裁剪，不能压到固定项）
+        let mut categories_clip: Option<egui::Rect> = None;
+        // 本帧选中分类行的 id + 绘制矩形（带让位偏移）
+        let mut selected_cat: Option<(i64, egui::Rect)> = None;
         if categories.is_empty() {
             ui.label(
                 egui::RichText::new("还没有分类")
@@ -157,6 +237,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                 .wheel_scroll_multiplier(egui::vec2(1.0, state.scroll_speed))
                 .max_height((ui.available_height() - 56.0).max(80.0))
                 .show(ui, |ui| {
+                    categories_clip = Some(ui.clip_rect());
                     let row_h = 28.0;
                     // 行距：与 ui 的 item_spacing.y 一致，用于「让位」位移量
                     let step = row_h + ui.spacing().item_spacing.y;
@@ -300,14 +381,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                             && hover_pos
                                 .map(|pos| draw_rect.contains(pos))
                                 .unwrap_or(false);
-                        theme::paint_list_item(
+                        // 用「此刻」的 show_note_page：本帧刚点了分类（例如从便签页面点回来）
+                        // 时 show_note_page 已在上面被置 false，选中态当帧生效、滑块才能当帧起步
+                        let is_selected =
+                            state.selected == BrowseKey::Category(category.id) && !state.show_note_page;
+                        if is_selected {
+                            selected_cat = Some((category.id, draw_rect));
+                        }
+                        theme::paint_list_item_flat(
                             ui,
                             ui.scope_id().with(("sidebar_cat_row_anim", category.id)),
                             draw_rect,
                             &category.name,
                             Some(category.count),
-                            state.selected == BrowseKey::Category(category.id)
-                                && !on_note_page,
+                            is_selected,
                             dragging,
                             hovered,
                             dragging && hovered,
@@ -393,6 +480,46 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                 });
         }
 
+        // ---- 选中高亮块：整个侧栏只有这一块，选中项切换时滑过去 ----
+        // 用本帧交互后的最新选中状态挑目标行：
+        // 便签页面优先（打开时左侧其它浏览项不再高亮），否则按 selected。
+        let selected_row: Option<(HighlightKey, egui::Rect)> = if state.show_note_page {
+            note_rect.map(|rect| (HighlightKey::NotePage, rect))
+        } else {
+            match state.selected {
+                BrowseKey::All => all_rect.map(|rect| (HighlightKey::All, rect)),
+                BrowseKey::Uncategorized => {
+                    uncategorized_rect.map(|rect| (HighlightKey::Uncategorized, rect))
+                }
+                BrowseKey::History => history_rect.map(|rect| (HighlightKey::History, rect)),
+                BrowseKey::Category(id) => selected_cat
+                    .filter(|(cid, _)| *cid == id)
+                    .map(|(cid, rect)| (HighlightKey::Category(cid), rect)),
+            }
+        };
+        if state.category_drag.is_some() {
+            // 拖分类让位时行位置在动：先隐藏，松手后直接落在选中行的新位置
+            state.sidebar_hl.hide();
+        } else if let Some((key, rect)) = selected_row {
+            let (highlight_rect, moving) = state.sidebar_hl.update(key, rect, dt);
+            if moving {
+                ui.ctx().request_repaint();
+            }
+            // 落在分类行上时用分类滚动区的裁剪；固定项用面板裁剪
+            let clip = match key {
+                HighlightKey::Category(_) => categories_clip.unwrap_or_else(|| ui.clip_rect()),
+                _ => ui.clip_rect(),
+            };
+            ui.painter()
+                .with_clip_rect(clip)
+                .set(
+                    highlight_slot,
+                    egui::Shape::rect_filled(highlight_rect, 6.0, p.bg_selected),
+                );
+        } else {
+            state.sidebar_hl.hide();
+        }
+
         ui.add_space(theme::SPACE_MD);
 
         // 新建分类
@@ -473,5 +600,54 @@ mod tests {
         }
         assert_eq!(s.value, 34.0);
         assert!(t > 0.1 && t < 0.4, "settle took {t}s");
+    }
+
+    #[test]
+    fn highlight_slides_between_rows_then_snaps_when_row_moves() {
+        let mut hl = SidebarHighlight::default();
+        let rect_a = egui::Rect::from_min_size(egui::pos2(0.0, 10.0), egui::vec2(180.0, 28.0));
+        let rect_b = rect_a.translate(egui::vec2(0.0, 34.0));
+        let dt = 1.0 / 60.0;
+
+        // 首次出现：直接落在选中行上，不播入场
+        let (r, moving) = hl.update(HighlightKey::All, rect_a, dt);
+        assert!(!moving);
+        assert_eq!(r, rect_a);
+
+        // 切换选中项：从旧位置连续出发、第一帧不瞬移到新行
+        let (first, moving) = hl.update(HighlightKey::Uncategorized, rect_b, dt);
+        assert!(moving);
+        assert!(first.center().y > rect_a.center().y);
+        assert!(first.center().y < rect_b.center().y);
+
+        // 临界阻尼：单调靠近、不过冲，最终精确落在新行中心
+        let mut prev = first.center().y;
+        let mut t = 0.0f32;
+        let mut guard = 0;
+        loop {
+            let (r, moving) = hl.update(HighlightKey::Uncategorized, rect_b, dt);
+            t += dt;
+            guard += 1;
+            assert!(r.center().y >= prev - 1e-4);
+            assert!(r.center().y <= rect_b.center().y + 1e-3);
+            prev = r.center().y;
+            if !moving || guard > 120 {
+                break;
+            }
+        }
+        assert_eq!(prev, rect_b.center().y);
+        assert!(t > 0.12 && t < 0.45, "settle took {t}s");
+
+        // 同一选中项但行移动了（滚动 / 缩放窗口 / 分类让位）：直接吸附，不拖尾
+        let moved_rect = rect_b.translate(egui::vec2(3.0, -40.0));
+        let (r, moving) = hl.update(HighlightKey::Uncategorized, moved_rect, dt);
+        assert!(!moving);
+        assert_eq!(r, moved_rect);
+
+        // 隐藏（拖分类中）后再出现：直接落在当前选中项，不从旧位置滑回来
+        hl.hide();
+        let (r, moving) = hl.update(HighlightKey::History, rect_a, dt);
+        assert!(!moving);
+        assert_eq!(r, rect_a);
     }
 }

@@ -453,6 +453,35 @@ pub fn list_item(
     draggable: bool,
     p: &Palette,
 ) -> egui::Response {
+    list_item_impl(ui, label, count, selected, dragging, draggable, p, true)
+}
+
+/// 与 `list_item` 相同，但不画「选中」底色 —— 侧栏的所有行共用一块会滑动的选中高亮
+/// （由 `sidebar` 统一绘制）；文字 / 计数的选中提亮照旧。
+#[allow(clippy::too_many_arguments)]
+pub fn list_item_flat(
+    ui: &mut egui::Ui,
+    label: &str,
+    count: Option<i64>,
+    selected: bool,
+    dragging: bool,
+    draggable: bool,
+    p: &Palette,
+) -> egui::Response {
+    list_item_impl(ui, label, count, selected, dragging, draggable, p, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_item_impl(
+    ui: &mut egui::Ui,
+    label: &str,
+    count: Option<i64>,
+    selected: bool,
+    dragging: bool,
+    draggable: bool,
+    p: &Palette,
+    paint_selected_fill: bool,
+) -> egui::Response {
     let height = 28.0;
     let width = ui.available_width();
     let sense = if draggable {
@@ -462,7 +491,7 @@ pub fn list_item(
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
 
-    paint_list_item(
+    paint_list_item_impl(
         ui,
         response.id,
         rect,
@@ -473,16 +502,16 @@ pub fn list_item(
         response.hovered(),
         response.contains_pointer(),
         p,
+        paint_selected_fill,
     );
     response
 }
 
-/// 在给定矩形上画一个列表项（不分配布局）。
-///
+/// 在给定矩形上画一个列表项（不分配布局），但不画选中底色（由侧栏的统一高亮滑块负责）。
 /// 单独拆出来是为了做「拖动排序时其他行平滑让位」：
 /// 行位置由调用方按动画偏移算好后，只借用这里的绘制。
 #[allow(clippy::too_many_arguments)]
-pub fn paint_list_item(
+pub fn paint_list_item_flat(
     ui: &mut egui::Ui,
     anim_id: egui::Id,
     rect: egui::Rect,
@@ -493,6 +522,35 @@ pub fn paint_list_item(
     hovered: bool,
     contains_pointer: bool,
     p: &Palette,
+) {
+    paint_list_item_impl(
+        ui,
+        anim_id,
+        rect,
+        label,
+        count,
+        selected,
+        dragging,
+        hovered,
+        contains_pointer,
+        p,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_list_item_impl(
+    ui: &mut egui::Ui,
+    anim_id: egui::Id,
+    rect: egui::Rect,
+    label: &str,
+    count: Option<i64>,
+    selected: bool,
+    dragging: bool,
+    hovered: bool,
+    contains_pointer: bool,
+    p: &Palette,
+    paint_selected_fill: bool,
 ) {
     // 拖拽时 hovered 可能被拖动的源控件抢走，用指针位置直接判断
     let drop_hover = dragging && contains_pointer;
@@ -521,7 +579,9 @@ pub fn paint_list_item(
     fill = mix_color(fill, p.bg_hover, hover_k);
     // 拖放目标：介于悬停与选中之间的底色，和「当前选中」区分
     fill = mix_color(fill, blend(p.bg_hover, p.bg_selected, 0.5), drop_k);
-    fill = mix_color(fill, p.bg_selected, sel_k);
+    if paint_selected_fill {
+        fill = mix_color(fill, p.bg_selected, sel_k);
+    }
 
     let painter = ui.painter();
     if fill.a() > 0 {

@@ -51,7 +51,10 @@ impl MoveDialog {
 
 /// 绘制小窗，返回用户这一帧点的小动作。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<MoveAction> {
-    let mut dialog = state.move_dialog.clone()?;
+    let Some(mut dialog) = state.move_dialog.clone() else {
+        state.dialog_fx.forget("move");
+        return None;
+    };
 
     let p_owned = state.palette_display;
     let p = &p_owned;
@@ -66,6 +69,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<MoveAction> {
     let mut open = true;
     let mut action = None;
     let mut changed = false;
+    let enter = state.dialog_fx.progress(ctx, "move");
 
     egui::Window::new("添加到分类")
         .open(&mut open)
@@ -77,6 +81,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<MoveAction> {
         .max_height(theme::dialog_size(ctx, 260.0).1)
         .default_pos(ctx.viewport_rect().center() - egui::vec2(130.0, 120.0))
         .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| {
             // 表情包名称只作参考，长名字自动换行
             ui.label(
                 egui::RichText::new(&dialog.name)
@@ -129,6 +134,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<MoveAction> {
                         }
                     }
                 });
+            });
         });
 
     // 点完之后把最新的勾选态写回，弹窗不关
@@ -137,6 +143,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<MoveAction> {
     }
     if !open {
         state.move_dialog = None;
+        state.dialog_fx.forget("move");
     }
     action
 }

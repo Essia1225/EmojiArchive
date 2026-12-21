@@ -5,7 +5,7 @@
 //! - 悬停动图：鼠标在 GIF / 动态 WebP 上停留一小会儿后逐帧解码播放，
 //!   离开后恢复静态缩略图（逐帧纹理按需上传，不一次性占用大量显存）
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,6 +103,12 @@ const ENTRY_STAGGER: f32 = 0.016;
 const ENTRY_STAGGER_STEPS: usize = 8;
 /// 入场起始的下移距离（px），随后上移回位
 const ENTRY_RISE: f32 = 8.0;
+/// 删除 / 移出后的 ghost 淡出时长（秒）与缩小的最大比例（结束时缩到 0.94）
+const GHOST_FADE_SECS: f64 = 0.16;
+const GHOST_SHRINK: f32 = 0.06;
+/// 两次网格绘制间隔超过这个时间，就不再认为列表差异属于「刚才那一次同视图重排」
+/// （比如从便签页面切回来 / 窗口在托盘里隐藏过）
+const FLIP_MAX_GAP: f64 = 0.5;
 
 /// 动图的一帧（已缩放到显示尺寸，RgbaImage 用 Arc 共享，避免复制）
 struct AnimFrame {
@@ -201,6 +207,25 @@ impl SelectAnim {
     }
 }
 
+/// 网格布局几何（列数 + 格子尺寸）。窗口缩放 / 拖侧栏分隔线导致它变化时，
+/// FLIP 直接落位（不把整屏位移当成重排）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct GridGeometry {
+    cols: usize,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+/// 已消失卡片的淡出快照：只用于绘制，不是列表数据（不参与计数 / 搜索 / 命中）。
+#[derive(Clone, Copy, Debug)]
+struct Ghost {
+    id: i64,
+    /// 上一帧的布局矩形（卡片槽位，不是放大后的渲染矩形）
+    rect: Rect,
+    /// 开始淡出的时刻（egui 秒）
+    born: f64,
+}
+
 /// 网格的纹理 / 动图缓存。放在 `AppState` 里跨帧复用。
 #[derive(Default)]
 pub struct GridCache {
@@ -238,6 +263,22 @@ pub struct GridCache {
     last_view_scope: Option<crate::BrowseKey>,
     /// 上次已处理的导入入场代号
     last_entry_epoch: u64,
+    /// FLIP：上一帧可见卡的布局矩形（id -> rect，供下一帧取旧中心播种）
+    prev_rects: HashMap<i64, Rect>,
+    /// 上一帧完整列表的 id 顺序（识别同视图内的重排 / 删除 / 新增）
+    prev_ids: Vec<i64>,
+    /// 上一帧的视图标识（筛选 + 搜索词）。不同就是换了视图，不播 FLIP / ghost
+    prev_view_key: Option<(Option<crate::BrowseKey>, String)>,
+    /// 上一帧网格绘制时刻（隔太久再画就不播重排）
+    prev_layout_at: Option<f64>,
+    /// 上一帧滚动偏移
+    prev_scroll_y: Option<f32>,
+    /// 上一帧布局几何
+    prev_geom: Option<GridGeometry>,
+    /// FLIP 同视图重排的渲染位置弹簧（id -> 位置，朝新槽位收敛；与排序拖动的 sort_positions 分开）
+    flip_positions: HashMap<i64, SpringPos>,
+    /// 删除 / 移出后的 ghost 淡出快照
+    ghosts: Vec<Ghost>,
 }
 
 impl GridCache {
@@ -251,12 +292,43 @@ impl GridCache {
         self.hover_fades.retain(|id, _| ids.contains(id));
         self.select_anims.retain(|id, _| ids.contains(id));
         self.box_preview.retain(|id, _| ids.contains(id));
+        self.flip_positions.retain(|id, _| ids.contains(id));
         if let Some(hover) = self.hover_id {
             if !ids.contains(&hover) {
                 self.hover_id = None;
             }
         }
     }
+}
+
+/// 找出两帧可见卡里「两帧都在场、但槽位中心变了」的卡片，返回 `(id, 旧中心)`。
+/// 用于给 FLIP 弹簧播种：新出现 / 已消失 / 位置没变的卡片都不需要新弹簧。
+fn flip_seeds(
+    prev: &[(i64, egui::Pos2)],
+    cur: &[(i64, egui::Pos2)],
+) -> Vec<(i64, egui::Pos2)> {
+    let before: HashMap<i64, egui::Pos2> = prev.iter().copied().collect();
+    cur.iter()
+        .filter_map(|(id, now)| {
+            before
+                .get(id)
+                .filter(|old| (**old - *now).length_sq() > 0.01)
+                .map(|old| (*id, *old))
+        })
+        .collect()
+}
+
+/// 同一视图里从上一帧到这一帧消失、且上一帧在可见区里的卡片 `(id, 旧布局矩形)`。
+fn vanished_visible(
+    prev_ids: &[i64],
+    prev_rects: &HashMap<i64, Rect>,
+    cur: &HashSet<i64>,
+) -> Vec<(i64, Rect)> {
+    prev_ids
+        .iter()
+        .filter(|id| !cur.contains(id))
+        .filter_map(|id| prev_rects.get(id).map(|rect| (*id, *rect)))
+        .collect()
 }
 
 /// 网格入场运动：`elapsed` 为距触发时刻的秒数，`rank` 为当前可见区内的先后顺序（0 起）。
@@ -283,6 +355,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
     let dt = ctx.input(|i| i.stable_dt);
+    // FLIP / ghost 用：本帧的视图标识与完整 id 顺序（此时 state.emojis 已是本帧数据）
+    let view_key = (state.emojis_filter.clone(), state.emojis_keyword.clone());
+    let cur_ids: Vec<i64> = state.emojis.iter().map(|e| e.id).collect();
 
     // ---- 网格入场触发：首次载入 / 切浏览位置 / 导入进新图 ----
     // 只认 emojis_filter（切分类、全部、未分类、历史时才变）和导入代号；
@@ -301,12 +376,52 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
         state.grid.entry_start = Some(now);
     }
 
+    // 只有「同一视图 + 连续绘制 + 不在入场动画里」时，列表 id 的差异才当作同视图重排 / 删除；
+    // 切分类 / 搜索词变化 / 导入入场都不算（入场动画照旧播放）。
+    let same_view = state.grid.entry_start.is_none()
+        && state.grid.prev_view_key.as_ref() == Some(&view_key)
+        && state.grid
+            .prev_layout_at
+            .is_some_and(|t| now - t <= FLIP_MAX_GAP);
+
     if state.emojis.is_empty() {
         state.grid.entry_start = None;
+        state.grid.flip_positions.clear();
+        state.grid.ghosts.clear();
+        state.grid.prev_ids.clear();
+        state.grid.prev_rects.clear();
+        state.grid.prev_view_key = None;
+        state.grid.prev_layout_at = None;
+        state.grid.prev_scroll_y = None;
+        state.grid.prev_geom = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).fill(p.canvas))
             .show(ui, |ui| empty_state(ui, p));
         return GridAction::default();
+    }
+
+    // ---- 同视图重排 / 删除检测（必须在 prev_* 被本帧覆盖之前）----
+    let list_changed = same_view && state.grid.prev_ids != cur_ids;
+    if !same_view {
+        state.grid.ghosts.clear();
+        state.grid.flip_positions.clear();
+    } else {
+        let cur_set: HashSet<i64> = cur_ids.iter().copied().collect();
+        // 淡出到时长 / 该 id 又回来了（例如撤销恢复）就移除 ghost；ghost 不是数据，不影响列表与计数
+        state
+            .grid
+            .ghosts
+            .retain(|g| now - g.born < GHOST_FADE_SECS && !cur_set.contains(&g.id));
+        if list_changed {
+            for (id, rect) in vanished_visible(&state.grid.prev_ids, &state.grid.prev_rects, &cur_set)
+            {
+                state.grid.ghosts.push(Ghost {
+                    id,
+                    rect,
+                    born: now,
+                });
+            }
+        }
     }
 
     // 字段级拆分借用：列表/目录/开关只读，grid 与重命名输入需要可变
@@ -375,7 +490,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             // 本帧可见行范围与内容原点（闭包内记录，闭包外卡片拖动框选时用）
             let mut box_geometry: Option<(egui::Pos2, std::ops::Range<usize>)> = None;
 
-            egui::ScrollArea::vertical()
+            let scroll_out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 // 滚轮灵敏度可在设置里调（默认比 egui 原生快一点）
                 .wheel_scroll_multiplier(egui::vec2(1.0, scroll_speed))
@@ -442,6 +557,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         });
                     }
                 });
+            let scroll_y = scroll_out.state.clamped_offset().y;
 
             // ---------------- 2) hover 判定（同一时刻只有一个格子） ----------------
             let mut hovered: Option<&Emoji> = None;
@@ -550,12 +666,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             // 勾选过渡 / 框选预选是否还在动（需要继续重绘）
             let mut select_animating = false;
             let mut preview_animating = false;
+            // FLIP 重排 / ghost 淡出是否还在动（需要继续重绘）
+            let mut flip_animating = false;
 
             // 拖拽命中 / 平滑让位用的卡片布局快照（下面的循环会消费 cells）
             let cell_layout: Vec<(usize, Rect)> = cells
                 .iter()
                 .map(|(rect, _, idx, _)| (*idx, *rect))
                 .collect();
+            let geometry = GridGeometry {
+                cols,
+                cell_w,
+                cell_h,
+            };
+            let geometry_changed = grid.prev_geom.as_ref() != Some(&geometry);
+            let scroll_moved = grid
+                .prev_scroll_y
+                .is_some_and(|prev| (prev - scroll_y).abs() > 0.5);
 
             // 入场动画过期就清掉：所有卡片都已到位，不再逐卡计算、也不再续帧。
             // 用触发时刻统一计时，所以入场结束后才滚进视野的卡片直接是最终状态，不会重播。
@@ -670,6 +797,70 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             } else {
                 grid.sort_positions.clear();
                 grid.sort_drag_slot = None;
+            }
+
+            // ---------------- 3.7) FLIP：同视图重排 / 删除后的卡片收拢 ----------------
+            // 置顶、历史里复制、撤销等 reload 后 id 顺序 / 集合变了但视图没变：
+            // 仍可见的卡片从上一帧的槽位出发，用同一套临界阻尼弹簧滑向新槽位（约 0.24s）。
+            // 切分类 / 改搜索词 / 导入入场 / 排序模式 / 拖动 / 框选 / 滚动 / 缩窗 都不播。
+            let allow_flip = !sort_mode
+                && same_view
+                && !entry_animating
+                && !geometry_changed
+                && !scroll_moved
+                && drag.is_none()
+                && sort_drag.is_none()
+                && box_rect.is_none();
+            if !allow_flip {
+                grid.flip_positions.clear();
+            }
+            if allow_flip {
+                if list_changed {
+                    let cur_centers: Vec<(i64, egui::Pos2)> = cell_layout
+                        .iter()
+                        .filter_map(|(idx, rect)| {
+                            emojis.get(*idx).map(|e| (e.id, rect.center()))
+                        })
+                        .collect();
+                    let prev_centers: Vec<(i64, egui::Pos2)> = cur_centers
+                        .iter()
+                        .filter_map(|(id, _)| {
+                            grid.prev_rects
+                                .get(id)
+                                .map(|old| (*id, old.center()))
+                        })
+                        .collect();
+                    for (id, old_center) in flip_seeds(&prev_centers, &cur_centers) {
+                        grid.flip_positions
+                            .entry(id)
+                            .or_insert_with(|| SpringPos::new(old_center));
+                    }
+                }
+                if !grid.flip_positions.is_empty() {
+                    let mut all_settled = true;
+                    for (idx, rect) in &cell_layout {
+                        let Some(emoji) = emojis.get(*idx) else {
+                            continue;
+                        };
+                        if let Some(spring) = grid.flip_positions.get_mut(&emoji.id) {
+                            if spring.step(rect.center(), dt, SORT_SPRING) {
+                                all_settled = false;
+                            }
+                        }
+                    }
+                    // 滚出视野的卡直接落最终位（留在表里会成为永远不收敛的孤儿弹簧）
+                    let visible_ids: HashSet<i64> = cell_layout
+                        .iter()
+                        .filter_map(|(idx, _)| emojis.get(*idx).map(|e| e.id))
+                        .collect();
+                    grid.flip_positions
+                        .retain(|id, _| visible_ids.contains(id));
+                    if all_settled || grid.flip_positions.is_empty() {
+                        grid.flip_positions.clear();
+                    } else {
+                        flip_animating = true;
+                    }
+                }
             }
 
             // 排序拖动卡片与悬停卡片放到最后绘制，保证它们在图层最上方
@@ -841,14 +1032,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 let hovered_this = grid.hover_id == Some(e.id);
                 let pressed_this = !sort_mode && resp.is_pointer_button_down_on();
 
-                // 排序拖动中：用平滑动画位置绘制（交互仍绑定原布局的 rect）
+                // 排序拖动中用 sort_positions；普通模式的同视图重排用 flip_positions
+                // （交互命中仍绑定原布局的 rect，不随动画浮动）
                 let base_rect = if sort_mode {
                     grid.sort_positions
                         .get(&e.id)
                         .map(|spring| Rect::from_center_size(spring.value(), rect.size()))
                         .unwrap_or(rect)
                 } else {
-                    rect
+                    grid.flip_positions
+                        .get(&e.id)
+                        .map(|spring| Rect::from_center_size(spring.value(), rect.size()))
+                        .unwrap_or(rect)
                 };
 
                 // 悬停放大 / 按压回弹：时基弹簧，进入轻微过冲后回落，移开临界阻尼收回
@@ -1251,6 +1446,38 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 // 原生拖出（默认未启用）在这里接管拖拽。
             }
 
+            // ---------------- 3.8) 删除 / 移出的 ghost：短暂淡出并略微缩小 ----------------
+            // 只用于绘制（不是列表数据）：计数、搜索、点击命中都不受影响。
+            if !grid.ghosts.is_empty() {
+                let mut ghost_painter = painter.clone();
+                for ghost in &grid.ghosts {
+                    let raw = ((now - ghost.born) / GHOST_FADE_SECS).clamp(0.0, 1.0) as f32;
+                    let k = smoothstep(raw);
+                    let fade = 1.0 - k;
+                    let scale = 1.0 - GHOST_SHRINK * k;
+                    let rect = Rect::from_center_size(ghost.rect.center(), ghost.rect.size() * scale);
+                    ghost_painter.set_opacity(fade);
+                    ghost_painter.rect_filled(rect, radius, p.card_bg);
+                    if let Some(thumb) = grid.atlas.get_existing(ghost.id) {
+                        let side = (ghost.rect.width() - 12.0).max(0.0) * scale;
+                        let margin = 6.0 * scale;
+                        let img_rect = Rect::from_min_size(
+                            rect.min + egui::vec2(margin, margin),
+                            egui::vec2(side, side),
+                        );
+                        draw_thumb(&ghost_painter, img_rect, &thumb, Color32::WHITE);
+                    }
+                    if p.card_border.a() > 0 {
+                        ghost_painter.rect_stroke(
+                            rect,
+                            radius,
+                            egui::Stroke::new(1.0, p.card_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+
             // 框选松手：刚被预选的卡片从预选强度接着淡入正式选中（避免先消失再出现）；
             // 原来已选中的卡片按正常淡出收回。这里只改过渡起点，切换语义仍由主程序处理。
             if let Some(ids) = &action.box_select {
@@ -1473,12 +1700,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 || select_animating
                 || preview_animating
                 || entry_animating
+                || flip_animating
+                || !grid.ghosts.is_empty()
             {
                 ctx.request_repaint();
             }
 
             // 图集页数超过上限时淘汰最久未用的页（释放显存）
             grid.atlas.trim();
+
+            // 记下本帧的布局快照：下一帧据此判断同视图重排 / 删除（ghost 用旧矩形）
+            grid.prev_rects = cell_layout
+                .iter()
+                .filter_map(|(idx, rect)| emojis.get(*idx).map(|e| (e.id, *rect)))
+                .collect();
+            if grid.prev_ids != cur_ids {
+                grid.prev_ids = cur_ids.clone();
+            }
+            grid.prev_view_key = Some(view_key.clone());
+            grid.prev_layout_at = Some(now);
+            grid.prev_scroll_y = Some(scroll_y);
+            grid.prev_geom = Some(geometry);
 
             action
         })
@@ -2123,5 +2365,69 @@ mod tests {
             prev = cur;
         }
         assert_eq!(prev, (1.0, 0.0));
+    }
+
+    #[test]
+    fn flip_seeds_only_moved_cards_and_keeps_old_centers() {
+        // 2 列：旧 [A B / C D]，新 [B A / C D]（置顶后交换前两张）
+        let a = egui::pos2(60.0, 60.0);
+        let b = egui::pos2(180.0, 60.0);
+        let c = egui::pos2(60.0, 180.0);
+        let d = egui::pos2(180.0, 180.0);
+        let prev = vec![(1, a), (2, b), (3, c), (4, d)];
+        let cur = vec![(2, a), (1, b), (3, c), (4, d)];
+        let seeds = flip_seeds(&prev, &cur);
+        assert_eq!(seeds.len(), 2);
+        // 弹簧从旧中心出发、目标由调用方取新 rect.center()
+        assert!(seeds.contains(&(1, a)));
+        assert!(seeds.contains(&(2, b)));
+        // 顺序没变：不播种
+        assert!(flip_seeds(&prev, &prev).is_empty());
+        // 新滚进视野的卡（没有旧中心）不播种，不播「飞入」
+        let cur2 = vec![(2, a), (3, b), (5, c), (4, d)];
+        let seeds2 = flip_seeds(&prev, &cur2);
+        assert!(!seeds2.iter().any(|(id, _)| *id == 5));
+        assert!(seeds2.iter().any(|(id, _)| *id == 2));
+
+        // 种子弹簧临界阻尼滑到新槽位、约 0.24s 停稳且不过冲
+        let mut spring = SpringPos::new(b);
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0f32;
+        let mut guard = 0;
+        while spring.step(a, dt, SORT_SPRING) {
+            t += dt;
+            guard += 1;
+            assert!(guard < 120);
+        }
+        assert_eq!(spring.value(), a);
+        assert!(t > 0.12 && t < 0.4, "settle took {t}s");
+    }
+
+    #[test]
+    fn vanished_visible_reports_only_removed_and_previously_visible() {
+        let mut prev_rects = HashMap::new();
+        prev_rects.insert(1, Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)));
+        prev_rects.insert(2, Rect::from_min_size(egui::pos2(110.0, 0.0), egui::vec2(100.0, 100.0)));
+        prev_rects.insert(3, Rect::from_min_size(egui::pos2(0.0, 110.0), egui::vec2(100.0, 100.0)));
+        let prev_ids = vec![1, 2, 3, 4];
+        // 删除 2（可见）与 4（上一帧不在可见区）
+        let cur: HashSet<i64> = [1, 3].into_iter().collect();
+        let gone = vanished_visible(&prev_ids, &prev_rects, &cur);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, 2);
+        assert_eq!(gone[0].1.min, egui::pos2(110.0, 0.0));
+        // 没有删除：空
+        let same: HashSet<i64> = [1, 2, 3, 4].into_iter().collect();
+        assert!(vanished_visible(&prev_ids, &prev_rects, &same).is_empty());
+        // ghost 淡出曲线端点与单调性：从完全不透明到 0，尺寸从 1 缩到 1-GHOST_SHRINK
+        let fade = |t: f32| 1.0 - smoothstep(t);
+        assert!(fade(0.0) == 1.0 && fade(1.0) == 0.0);
+        let mut last = 1.0;
+        for i in 0..=20 {
+            let v = fade(i as f32 / 20.0);
+            assert!(v <= last + 1e-6 && (0.0..=1.0).contains(&v));
+            last = v;
+        }
+        assert!(1.0 - GHOST_SHRINK * smoothstep(1.0) < 1.0);
     }
 }

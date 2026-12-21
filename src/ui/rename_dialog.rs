@@ -72,6 +72,7 @@ pub enum RenameAction {
 /// 绘制重命名小窗，返回用户确认的操作。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
     let Some(dialog) = state.rename_dialog.as_mut() else {
+        state.dialog_fx.forget("rename");
         return None;
     };
 
@@ -103,6 +104,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
     let mut open = true;
     let mut action = None;
     let mut cancel = false;
+    let enter = state.dialog_fx.progress(ctx, "rename");
 
     egui::Window::new(title)
         .open(&mut open)
@@ -115,6 +117,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
             ctx.viewport_rect().center() - egui::vec2(dialog_w / 2.0, estimated_h / 2.0),
         )
         .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| {
             // 在 TextEdit 之前消费 Enter：焦点不在输入框时也能提交
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
@@ -172,10 +175,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
                     cancel = true;
                 }
             });
+            });
         });
 
     if action.is_some() || cancel || !open {
         state.rename_dialog = None;
+        state.dialog_fx.forget("rename");
     }
     action
 }

@@ -10,6 +10,7 @@ use crate::{theme, AppState};
 /// 绘制导出小窗，返回用户选择的范围（`None` = 还没选/已关闭）。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ExportScope> {
     if !state.show_export_dialog {
+        state.dialog_fx.forget("export");
         return None;
     }
 
@@ -26,6 +27,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ExportScope> {
     let mut open = true;
     let mut action = None;
     let mut close = false;
+    let enter = state.dialog_fx.progress(ctx, "export");
 
     egui::Window::new("导出备份")
         .open(&mut open)
@@ -37,6 +39,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ExportScope> {
         .max_height(theme::dialog_size(ctx, 280.0).1)
         .default_pos(ctx.viewport_rect().center() - egui::vec2(140.0, 140.0))
         .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| {
             ui.label(
                 egui::RichText::new("打包 data.json 与原始图片（不含缩略图）")
                     .size(11.0)
@@ -80,10 +83,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ExportScope> {
                         }
                     });
             }
+            });
         });
 
     if close || action.is_some() || !open {
         state.show_export_dialog = false;
+        state.dialog_fx.forget("export");
     }
     action
 }

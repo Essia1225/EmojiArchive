@@ -19,6 +19,7 @@ pub enum ImportChoice {
 /// 绘制导入小窗，返回用户的选择。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ImportChoice> {
     if !state.show_import_dialog {
+        state.dialog_fx.forget("import");
         return None;
     }
 
@@ -47,6 +48,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ImportChoice> {
 
     let mut open = true;
     let mut choice = None;
+    let enter = state.dialog_fx.progress(ctx, "import");
 
     egui::Window::new("导入表情包")
         .open(&mut open)
@@ -58,6 +60,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ImportChoice> {
         .max_height(theme::dialog_size(ctx, 300.0).1)
         .default_pos(ctx.viewport_rect().center() - egui::vec2(150.0, 90.0))
         .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| {
             ui.label(egui::RichText::new(format!("导入到：{target}")).color(p.text_secondary));
             ui.label(
                 egui::RichText::new("支持 gif / png / jpg / jpeg / webp，动图也能导入")
@@ -105,10 +108,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ImportChoice> {
                     .size(11.0)
                     .color(p.text_weak),
             );
+            });
         });
 
     if choice.is_some() || !open {
         state.show_import_dialog = false;
+        state.dialog_fx.forget("import");
     }
     choice
 }

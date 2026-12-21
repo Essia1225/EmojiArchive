@@ -152,6 +152,10 @@ pub struct AppState {
     pub grid_grab_offset: egui::Vec2,
     /// 分类行拖动排序时的动画偏移（id -> 位置弹簧，当前 y 偏移 + 速度），用于让位与松手回位
     pub category_offsets: std::collections::HashMap<i64, crate::ui::motion::Spring>,
+    /// 侧栏选中高亮滑块的跨帧状态（单一底板在行之间滑动）
+    pub sidebar_hl: ui::sidebar::SidebarHighlight,
+    /// 各对话框入场淡入进度（按窗口 key 记录打开时刻；关闭即时，不保留状态）
+    pub dialog_fx: ui::dialog_fx::DialogFx,
     /// 侧栏宽度占窗口宽度的比例（默认 0.2 ≈ 1:4，可拖分隔线调整）
     pub sidebar_ratio: f32,
     /// Ctrl+Z 撤销栈：只记录「分类归属变更」（内存中，重启清空，最多 50 步）
@@ -253,6 +257,8 @@ impl Default for AppState {
             category_drop_index: None,
             grid_grab_offset: egui::Vec2::ZERO,
             category_offsets: std::collections::HashMap::new(),
+            sidebar_hl: Default::default(),
+            dialog_fx: Default::default(),
             sidebar_ratio: 0.2,
             undo_stack: Vec::new(),
             hotkey: "Alt+`".to_owned(),

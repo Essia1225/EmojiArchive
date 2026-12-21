@@ -109,6 +109,38 @@ impl ThumbAtlas {
         })
     }
 
+    /// 取一张已经加载进图集的缩略图（不解码、不分配槽位）。
+    ///
+    /// 删除 / 移出后的 ghost 淡出用：文件可能已经从磁盘删掉，不能再走 `get` 解码。
+    /// 槽位不在、所在页已被淘汰或 cell 尚未填时返回 None（ghost 就只淡出卡片底）。
+    pub fn get_existing(&mut self, id: i64) -> Option<ThumbRef> {
+        self.frame += 1;
+        let slot = *self.slots.get(&id)?;
+        let page_idx = slot.slot / PER_PAGE;
+        let cell = slot.slot % PER_PAGE;
+        let page = self.pages.get_mut(&page_idx)?;
+        if !page.filled[cell] {
+            return None;
+        }
+        page.last_used = self.frame;
+        let cell_x = (cell % GRID) as f32;
+        let cell_y = (cell / GRID) as f32;
+        let ox = cell_x * CELL as f32 + ((CELL - slot.w) / 2) as f32;
+        let oy = cell_y * CELL as f32 + ((CELL - slot.h) / 2) as f32;
+        let uv = egui::Rect::from_min_max(
+            egui::pos2(ox / PAGE as f32, oy / PAGE as f32),
+            egui::pos2(
+                (ox + slot.w as f32) / PAGE as f32,
+                (oy + slot.h as f32) / PAGE as f32,
+            ),
+        );
+        Some(ThumbRef {
+            tex: page.tex.id(),
+            uv,
+            size: egui::vec2(slot.w as f32, slot.h as f32),
+        })
+    }
+
     /// 超过页数上限时按最久未用淘汰（淘汰后纹理释放，滚回时按需重建）。
     pub fn trim(&mut self) {
         if self.pages.len() <= MAX_PAGES {

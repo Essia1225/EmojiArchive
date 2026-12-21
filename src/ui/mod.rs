@@ -2,6 +2,7 @@ pub mod atlas;
 pub mod batch_bar;
 pub mod category_dialog;
 pub mod delete_dialog;
+pub mod dialog_fx;
 pub mod export_dialog;
 pub mod grid;
 pub mod import_dialog;

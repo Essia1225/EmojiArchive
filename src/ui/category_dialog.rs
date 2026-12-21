@@ -19,7 +19,10 @@ pub enum CategoryAction {
 
 /// 渲染分类对话框，返回用户确认的操作。
 pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<CategoryAction> {
-    let dialog = state.category_dialog.clone()?;
+    let Some(dialog) = state.category_dialog.clone() else {
+        state.dialog_fx.forget("category");
+        return None;
+    };
     let p_owned = state.palette_display;
     let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
@@ -32,6 +35,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<CategoryAction>
 
     let mut open = true;
     let mut action = None;
+    let enter = state.dialog_fx.progress(ctx, "category");
 
     let title = match &dialog {
         CategoryDialog::Create => "新建分类",
@@ -48,7 +52,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<CategoryAction>
         .max_width(theme::dialog_size(ctx, 260.0).0)
         .max_height(theme::dialog_size(ctx, 260.0).1)
         .default_pos(ctx.viewport_rect().center() - egui::vec2(130.0, 70.0))
-        .show(ctx, |ui| match dialog {
+        .show(ctx, |ui| {
+            crate::ui::dialog_fx::animated_ui(ui, enter, |ui| match dialog {
             CategoryDialog::Create => {
                 // 在 TextEdit 之前消费 Enter：焦点不在输入框时也能提交
                 let enter =
@@ -137,12 +142,14 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<CategoryAction>
                     }
                 });
             }
+            });
         });
 
     // 关闭 / 点确定后清理对话框
     if action.is_some() || !open {
         state.category_dialog = None;
         state.category_input.clear();
+        state.dialog_fx.forget("category");
     }
 
     // 取消动作返回空字符串时忽略
