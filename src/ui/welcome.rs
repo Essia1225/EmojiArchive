@@ -75,7 +75,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
     }
     // 文案每次打开时读一份（改完 welcome.txt 不用重启也能看到，代价可忽略）
     let blocks = state.welcome_doc.blocks.clone();
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
 
     let frame = egui::Frame::window(&ctx.style_of(egui::Theme::Dark))

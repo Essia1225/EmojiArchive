@@ -9,6 +9,7 @@ use egui::Color32;
 
 /// 一套完整配色。
 #[allow(dead_code)] // accent_soft / pin 为后续功能预留
+#[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub name: &'static str,
     pub bg_base: Color32,
@@ -158,6 +159,76 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
 /// 按索引取预设（越界回退到第一个）
 pub fn preset(index: usize) -> &'static Palette {
     PRESETS.get(index).copied().unwrap_or(&DARK)
+}
+
+/// 主题切换过渡时长（秒）。
+pub const THEME_FADE_SECS: f64 = 0.28;
+
+/// 一次主题过渡：从 `from` 渐变到当前 `palette_index` 对应的预设。
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteTween {
+    pub from: Palette,
+    /// 过渡开始的 egui 时间（秒）
+    pub start: f64,
+}
+
+/// 主题过渡用的缓入缓出（smoothstep，0..1）。
+pub fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 两套配色逐字段线性混合（t=0 取 a，t=1 取 b）。
+///
+/// - 所有颜色按存储的 RGBA 原值混合（Color32 是预乘 alpha，直接混合通道即可正确渐变 alpha）；
+/// - 阴影的偏移 / 模糊 / 扩散取整、颜色同步混合；
+/// - `card_hover_tint` 等数值字段也一起插值，保证主题过渡时不会有一项「跳一下」。
+pub fn mix_palette(a: &Palette, b: &Palette, t: f32) -> Palette {
+    let t = t.clamp(0.0, 1.0);
+    let mix_f = |x: f32, y: f32| x + (y - x) * t;
+    let col = |x: Color32, y: Color32| {
+        let m = |p: u8, q: u8| (p as f32 + (q as f32 - p as f32) * t).round() as u8;
+        Color32::from_rgba_premultiplied(
+            m(x.r(), y.r()),
+            m(x.g(), y.g()),
+            m(x.b(), y.b()),
+            m(x.a(), y.a()),
+        )
+    };
+    let shadow = |x: egui::Shadow, y: egui::Shadow| egui::Shadow {
+        offset: [
+            mix_f(x.offset[0] as f32, y.offset[0] as f32).round() as i8,
+            mix_f(x.offset[1] as f32, y.offset[1] as f32).round() as i8,
+        ],
+        blur: mix_f(x.blur as f32, y.blur as f32).round() as u8,
+        spread: mix_f(x.spread as f32, y.spread as f32).round() as u8,
+        color: col(x.color, y.color),
+    };
+    Palette {
+        name: if t < 0.5 { a.name } else { b.name },
+        bg_base: col(a.bg_base, b.bg_base),
+        bg_panel: col(a.bg_panel, b.bg_panel),
+        bg_card: col(a.bg_card, b.bg_card),
+        bg_input: col(a.bg_input, b.bg_input),
+        text_primary: col(a.text_primary, b.text_primary),
+        text_secondary: col(a.text_secondary, b.text_secondary),
+        text_weak: col(a.text_weak, b.text_weak),
+        accent: col(a.accent, b.accent),
+        accent_soft: col(a.accent_soft, b.accent_soft),
+        border: col(a.border, b.border),
+        pin: col(a.pin, b.pin),
+        danger: col(a.danger, b.danger),
+        bg_hover: col(a.bg_hover, b.bg_hover),
+        bg_selected: col(a.bg_selected, b.bg_selected),
+        selection: col(a.selection, b.selection),
+        canvas: col(a.canvas, b.canvas),
+        card_bg: col(a.card_bg, b.card_bg),
+        card_hover_tint: mix_f(a.card_hover_tint, b.card_hover_tint),
+        card_border: col(a.card_border, b.card_border),
+        card_border_hover: col(a.card_border_hover, b.card_border_hover),
+        card_shadow: shadow(a.card_shadow, b.card_shadow),
+        card_shadow_hover: shadow(a.card_shadow_hover, b.card_shadow_hover),
+    }
 }
 
 // ---------------- 间距节奏 ----------------
@@ -472,5 +543,31 @@ mod tests {
             assert_eq!(p.card_shadow, egui::Shadow::NONE);
             assert_eq!(p.card_shadow_hover, egui::Shadow::NONE);
         }
+    }
+
+    #[test]
+    fn mix_palette_hits_both_ends_and_blends_all_channels() {
+        // 两端分别等于起点与终点（含阴影 / 数值字段）
+        let start = mix_palette(&DARK, &LIGHT, 0.0);
+        let end = mix_palette(&DARK, &LIGHT, 1.0);
+        assert_eq!(start.bg_panel, DARK.bg_panel);
+        assert_eq!(start.accent, DARK.accent);
+        assert_eq!(start.card_shadow, DARK.card_shadow);
+        assert_eq!(start.name, DARK.name);
+        assert_eq!(end.bg_panel, LIGHT.bg_panel);
+        assert_eq!(end.card_shadow, LIGHT.card_shadow);
+        assert!((end.card_hover_tint - LIGHT.card_hover_tint).abs() < 1e-6);
+        assert_eq!(end.name, LIGHT.name);
+        // 中点：颜色按通道线性，alpha、悬停混色比例、阴影模糊值也一起过渡
+        let mid = mix_palette(&DARK, &LIGHT, 0.5);
+        assert_eq!(mid.bg_base, Color32::from_rgb(137, 137, 139));
+        assert_eq!(mid.accent_soft.a(), (26 + 30) / 2);
+        assert!((mid.card_hover_tint - 0.105).abs() < 1e-6);
+        assert_eq!(mid.card_shadow.blur, 2); // 0 → 3 的中点 1.5 四舍五入
+        assert_eq!(mid.card_shadow_hover.blur, 6); // 0 → 12 的中点
+        // 缓动端点
+        assert_eq!(ease_in_out(0.0), 0.0);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert!((ease_in_out(0.5) - 0.5).abs() < 1e-6);
     }
 }

@@ -24,7 +24,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<BatchAction> {
         return None;
     }
 
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let mut action = None;
 
     egui::Panel::top("batch_bar").show(ui, |ui| {

@@ -27,7 +27,8 @@ pub fn random_kaomoji() -> String {
 ///
 /// 窄窗口下自动隐藏左侧标题并压缩搜索框，按钮始终排在右侧且不重叠。
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let mut action = None;
 
     egui::Panel::top("top_bar").exact_size(48.0).show(ui, |ui| {

@@ -46,7 +46,8 @@ pub fn toggle(ctx: &egui::Context, state: &mut AppState) {
 /// CentralPanel 覆盖，浮层窗口也会被主窗口裁切；独立窗口最省事也最稳。
 /// 窗口关闭系统默认装饰（decorations=false），标题栏自绘，风格与主界面一致。
 pub fn show_window(ctx: &egui::Context, state: &mut AppState) {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     // 窗口常驻不销毁：关闭只是隐藏，再次打开不用重建 OS 窗口（避免每次闪一下）
     let mut builder = egui::ViewportBuilder::default()
         .with_title("设置")
@@ -222,7 +223,8 @@ fn row_head(ui: &mut egui::Ui, p: &theme::Palette, label: &str) -> bool {
 /// 每个连续量都排成两行：上行「标签 + 重置」，下行滑块独占整行。
 /// 这样面板再窄也不会出现「滑块 + 数值 + 文字 + 重置挤一行」导致的溢出/裁切。
 fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let inner_w = (panel_w - 24.0).max(120.0);
 
     // 顶部：标题 + 收起（顺序 horizontal + 计算空白，别用 right_to_left）
@@ -251,12 +253,6 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
     // ---- 主题 ----
     if row_head(ui, &p, "主题") {
         state.palette_index = 0;
-        theme::apply(
-            ui.ctx(),
-            theme::preset(0),
-            state.corner_radius,
-            state.font_size,
-        );
     }
     egui::ComboBox::from_id_salt("theme_combo")
         .selected_text(theme::preset(state.palette_index).name)
@@ -268,7 +264,6 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
                     .clicked()
                 {
                     state.palette_index = i;
-                    theme::apply(ui.ctx(), preset, state.corner_radius, state.font_size);
                 }
             }
         });
@@ -297,7 +292,7 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
     if radius_res.changed() {
         theme::apply(
             ui.ctx(),
-            theme::preset(state.palette_index),
+            &state.palette_display,
             state.corner_radius,
             state.font_size,
         );
@@ -316,7 +311,7 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
     if size_res.changed() {
         theme::apply(
             ui.ctx(),
-            theme::preset(state.palette_index),
+            &state.palette_display,
             state.corner_radius,
             state.font_size,
         );
@@ -467,12 +462,6 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
             state.scroll_speed = 1.6;
             state.show_names = true;
             state.edge_snap = true;
-            theme::apply(
-                ui.ctx(),
-                theme::preset(state.palette_index),
-                state.corner_radius,
-                state.font_size,
-            );
         }
     });
 

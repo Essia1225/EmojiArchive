@@ -22,7 +22,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<ImportChoice> {
         return None;
     }
 
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
 
     let frame = egui::Frame::window(&ctx.style_of(egui::Theme::Dark))

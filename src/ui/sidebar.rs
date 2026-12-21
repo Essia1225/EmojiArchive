@@ -17,7 +17,8 @@ pub enum DropTarget {
 /// 供网格松手时做命中测试（拖到分类 = 加入该分类；拖到「未分类」= 从当前分类移出）。
 /// 返回值：用户在侧栏里拖动分类改了顺序时，返回新的分类 id 顺序（由 App 层写库）。
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let mut reorder_request: Option<Vec<i64>> = None;
     // 主区正显示便签页面时，表情浏览项（全部/未分类/历史/分类）不高亮
     let on_note_page = state.show_note_page;

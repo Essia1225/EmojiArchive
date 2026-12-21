@@ -12,6 +12,19 @@ use crate::{theme, AppState};
 const DIALOG_W: f32 = 380.0;
 /// 重命名窗口的最大高度上限（条目多时列表在其内部滚动）
 const DIALOG_MAX_H: f32 = 420.0;
+/// 每个重命名输入框的高度（与下面 `add_sized` 的 28.0 一致）
+const ROW_H: f32 = 28.0;
+/// 条目输入框之间的垂直间距（与列表里的 `item_spacing.y` 一致）
+const ROW_GAP: f32 = 8.0;
+
+/// 条目列表的自然高度（不滚动时刚好放下所有输入框）；条目多时由调用方截到上限后滚动。
+fn natural_list_height(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * ROW_H + count.saturating_sub(1) as f32 * ROW_GAP
+    }
+}
 
 /// 一条待重命名的条目
 #[derive(Clone)]
@@ -62,7 +75,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
         return None;
     };
 
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
 
     let frame = egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
@@ -81,6 +95,10 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
     let dialog_h = viewport_max_h.min(DIALOG_MAX_H);
     // 列表可滚动区域的最大高度（给标题栏/按钮/内边距留出空间）
     let list_max_h = (dialog_h - 96.0).max(72.0);
+    // 窗口高度随条目数变化：条目少时列表直接取自然高度（窗口变矮），
+    // 超过上限后列表封顶并出现滚动，窗口最高不超过 dialog_h。
+    let list_h = natural_list_height(dialog.items.len()).min(list_max_h);
+    let estimated_h = (list_h + 96.0).min(dialog_h);
 
     let mut open = true;
     let mut action = None;
@@ -89,13 +107,13 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
     egui::Window::new(title)
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .default_width(dialog_w)
-        .min_width(dialog_w)
-        .max_width(dialog_w)
-        .max_height(dialog_h)
-        .default_pos(ctx.viewport_rect().center() - egui::vec2(dialog_w / 2.0, 90.0))
+        // 每一步都用当前条目数算出的固定尺寸：egui 的非 resizable 窗口不会自动变矮，
+        // 只设 max_height 会一直停在 420 的默认高度；fixed_size 才能让 1 条 / 多条各得其所。
+        .fixed_size([dialog_w, estimated_h])
+        .default_pos(
+            ctx.viewport_rect().center() - egui::vec2(dialog_w / 2.0, estimated_h / 2.0),
+        )
         .show(ctx, |ui| {
             // 在 TextEdit 之前消费 Enter：焦点不在输入框时也能提交
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -103,8 +121,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
             // 可滚动的条目列表
             egui::ScrollArea::vertical()
                 .id_salt("rename_dialog_list")
-                .auto_shrink([false, false])
-                .max_height(list_max_h)
+                // 横向铺满、纵向随内容收缩；条目多时由 max_height 封顶并滚动
+                .auto_shrink([false, true])
+                .max_height(list_h)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for item in dialog.items.iter_mut() {
@@ -159,4 +178,25 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> Option<RenameAction> {
         state.rename_dialog = None;
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_list_height_follows_item_count_and_caps_for_scroll() {
+        assert_eq!(natural_list_height(0), 0.0);
+        assert_eq!(natural_list_height(1), ROW_H);
+        assert_eq!(natural_list_height(2), 2.0 * ROW_H + ROW_GAP);
+        assert_eq!(natural_list_height(5), 5.0 * ROW_H + 4.0 * ROW_GAP);
+        // 多一条就多一行 + 一个行距：窗口随条目数长高
+        assert!(natural_list_height(10) > natural_list_height(9));
+        // show 里会再和列表上限取 min：超过上限后高度封顶、改为内部滚动
+        let list_max_h = 324.0;
+        assert_eq!(natural_list_height(20).min(list_max_h), list_max_h);
+        assert!(natural_list_height(3).min(list_max_h) < list_max_h);
+        // 单条时明显小于过去的固定占位高度（420 - 96）
+        assert!(natural_list_height(1) < 100.0);
+    }
 }

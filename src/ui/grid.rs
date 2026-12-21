@@ -82,6 +82,14 @@ const PREVIEW_TINT_ALPHA: f32 = 12.0;
 const PREVIEW_BORDER_ALPHA: f32 = 150.0;
 /// 框选松手后，新选中的卡片从预选强度接着淡入的起始进度（避免先消失再出现）
 const SELECT_SEED_FROM_PREVIEW: f32 = 0.35;
+/// 网格入场：单卡淡入 + 上移的时长（秒）
+const ENTRY_DURATION: f32 = 0.20;
+/// 相邻卡片的错开间隔（秒）
+const ENTRY_STAGGER: f32 = 0.016;
+/// 最多错开几个间隔（第 10 张起同一批启动；总时长约 0.128 + 0.20 = 0.328s）
+const ENTRY_STAGGER_STEPS: usize = 8;
+/// 入场起始的下移距离（px），随后上移回位
+const ENTRY_RISE: f32 = 8.0;
 
 /// 动图的一帧（已缩放到显示尺寸，RgbaImage 用 Arc 共享，避免复制）
 struct AnimFrame {
@@ -206,6 +214,12 @@ pub struct GridCache {
     select_anims: HashMap<i64, SelectAnim>,
     /// 框选拖动中的预选权重（id -> 0..1；只在框选期间有值）
     box_preview: HashMap<i64, f32>,
+    /// 网格入场动画的触发时刻（egui 秒）；None = 不在入场中
+    entry_start: Option<f64>,
+    /// 上次看到的列表筛选（检测切分类 / 全部 / 未分类 / 历史；不认搜索词）
+    last_view_scope: Option<crate::BrowseKey>,
+    /// 上次已处理的导入入场代号
+    last_entry_epoch: u64,
 }
 
 impl GridCache {
@@ -224,6 +238,15 @@ impl GridCache {
             }
         }
     }
+}
+
+/// 网格入场运动：`elapsed` 为距触发时刻的秒数，`rank` 为当前可见区内的先后顺序（0 起）。
+/// 返回 `(不透明度 0..1, 向下偏移像素)`：ease-out cubic，从下方 `ENTRY_RISE` 处上移回位，不过冲。
+fn entry_motion(elapsed: f64, rank: usize) -> (f32, f32) {
+    let delay = ENTRY_STAGGER as f64 * rank.min(ENTRY_STAGGER_STEPS) as f64;
+    let t = ((elapsed - delay) / ENTRY_DURATION as f64).clamp(0.0, 1.0) as f32;
+    let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    (eased, (1.0 - eased) * ENTRY_RISE)
 }
 
 /// 把 0..1 的线性进度朝目标推进一步（走完全程需 `duration_secs` 秒），返回是否还在动。
@@ -255,13 +278,32 @@ fn with_alpha(c: Color32, alpha: f32) -> Color32 {
 ///
 /// 返回本帧产生的动作（复制 / 拖出），由 App 层执行系统调用。
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
     let dt = ctx.input(|i| i.stable_dt);
 
+    // ---- 网格入场触发：首次载入 / 切浏览位置 / 导入进新图 ----
+    // 只认 emojis_filter（切分类、全部、未分类、历史时才变）和导入代号；
+    // 搜索逐字变化不在这里（emojis_filter 不变）→ 不会每敲一个字重播入场。
+    let view_filter = state.emojis_filter.clone();
+    let entered_view = {
+        let grid = &mut state.grid;
+        let scope_changed =
+            view_filter.is_some() && grid.last_view_scope.as_ref() != view_filter.as_ref();
+        grid.last_view_scope = view_filter;
+        let import_changed = grid.last_entry_epoch != state.grid_entry_epoch;
+        grid.last_entry_epoch = state.grid_entry_epoch;
+        scope_changed || import_changed
+    };
+    if entered_view && !state.emojis.is_empty() {
+        state.grid.entry_start = Some(now);
+    }
+
     if state.emojis.is_empty() {
+        state.grid.entry_start = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).fill(p.canvas))
             .show(ui, |ui| empty_state(ui, p));
@@ -516,6 +558,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 .map(|(rect, _, idx, _)| (*idx, *rect))
                 .collect();
 
+            // 入场动画过期就清掉：所有卡片都已到位，不再逐卡计算、也不再续帧。
+            // 用触发时刻统一计时，所以入场结束后才滚进视野的卡片直接是最终状态，不会重播。
+            let entry_total =
+                ENTRY_DURATION as f64 + ENTRY_STAGGER as f64 * ENTRY_STAGGER_STEPS as f64;
+            if let Some(start) = grid.entry_start {
+                if now - start >= entry_total {
+                    grid.entry_start = None;
+                }
+            }
+            let entry_start = grid.entry_start;
+            let entry_animating = entry_start.is_some();
+            // 入场错开顺序以「当前可见区第一张」为 0（虚拟滚动滚到中间时也按屏内顺序错开）
+            let first_visible_idx = cell_layout.first().map(|(index, _)| *index).unwrap_or(0);
+
             // ---------------- 3.6) 排序拖动：计算平滑让位位置 ----------------
             if sort_mode {
                 if let (Some(drag_id), Some(pos)) = (*sort_drag, pointer) {
@@ -656,7 +712,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 grid.box_preview.clear();
             }
 
-            for (rect, resp, _idx, e) in cells {
+            for (rect, resp, idx, e) in cells {
                 if sort_mode {
                     // 排序模式：拖动换位；松手落在侧栏分类行上 = 加入该分类
                     // （把分类拖动放在排序模式里，普通模式的拖动留给「拖出/复制」）
@@ -812,8 +868,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     }
                     spring.value
                 };
-                let render_rect =
-                    Rect::from_center_size(base_rect.center(), base_rect.size() * scale_now);
+                // 网格入场：按可见区内的先后顺序错开，淡入 + 从下方 8px 处上移回位（ease-out）。
+                let (entry_alpha, entry_dy) = match entry_start {
+                    Some(start) => {
+                        entry_motion(now - start, idx.saturating_sub(first_visible_idx))
+                    }
+                    None => (1.0, 0.0),
+                };
+                let render_rect = Rect::from_center_size(
+                    base_rect.center() + egui::vec2(0.0, entry_dy),
+                    base_rect.size() * scale_now,
+                );
+                // 这张卡本帧的画笔：入场时整体降不透明度（底色 / 图片 / 名称 / 描边 / 勾选角标一起淡入）。
+                // 只在本张卡的绘制区间内遮蔽外层的 painter，循环后的选框 / 拖动预览不受影响。
+                let mut card_painter = painter.clone();
+                card_painter.set_opacity(entry_alpha);
+                let painter = card_painter;
 
                 // 卡片背景：悬停时混入一点强调色
                 let bg = if hovered_this {
@@ -832,7 +902,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 if shadow.color.a() > 0
                     && content_clip.map_or(true, |clip| clip.contains_rect(base_rect))
                 {
-                    shadow_painter.add(shadow.as_shape(render_rect, radius));
+                    // 阴影也跟随入场淡入（阴影用的是放宽裁剪的独立画笔）
+                    let mut sp = shadow_painter.clone();
+                    sp.multiply_opacity(entry_alpha);
+                    sp.add(shadow.as_shape(render_rect, radius));
                 }
                 painter.rect_filled(render_rect, radius, bg);
                 // 常驻 / 悬停描边（只描 1px，选中时的 2px 强调色描边仍由下面覆盖）
@@ -1375,6 +1448,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 || hover_animating
                 || select_animating
                 || preview_animating
+                || entry_animating
             {
                 ctx.request_repaint();
             }
@@ -1996,5 +2070,34 @@ mod tests {
             with_alpha(egui::Color32::WHITE, 999.0),
             egui::Color32::WHITE
         );
+    }
+
+    #[test]
+    fn entry_motion_fades_in_rises_and_staggers_then_settles() {
+        // 起始帧：完全透明、在下方 ENTRY_RISE 处
+        assert_eq!(entry_motion(0.0, 0), (0.0, ENTRY_RISE));
+        // 总时长到期：任意顺位的卡片都完全显示并回位
+        let total = ENTRY_DURATION as f64 + ENTRY_STAGGER as f64 * ENTRY_STAGGER_STEPS as f64;
+        for rank in [0usize, 1, ENTRY_STAGGER_STEPS, ENTRY_STAGGER_STEPS + 7, 100] {
+            assert_eq!(entry_motion(total, rank), (1.0, 0.0));
+        }
+        // 错开：同一时刻第 0 张已开始淡入，第 1 张还没开始
+        let half_step = ENTRY_STAGGER as f64 * 0.5;
+        assert!(entry_motion(half_step, 0).0 > 0.0);
+        assert_eq!(entry_motion(half_step, 1).0, 0.0);
+        // 超过封顶数的卡片与最后一档完全同步（不会把总时长越拖越长）
+        assert_eq!(
+            entry_motion(0.15, ENTRY_STAGGER_STEPS),
+            entry_motion(0.15, ENTRY_STAGGER_STEPS + 6)
+        );
+        // 单调：淡入只增、偏移只减，始终落在有效范围内，不回弹
+        let mut prev = entry_motion(0.0, 3);
+        for i in 1..=40 {
+            let cur = entry_motion(i as f64 * 0.0125, 3);
+            assert!(cur.0 >= prev.0 && cur.0 <= 1.0);
+            assert!(cur.1 <= prev.1 && cur.1 >= 0.0);
+            prev = cur;
+        }
+        assert_eq!(prev, (1.0, 0.0));
     }
 }

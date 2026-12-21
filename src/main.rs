@@ -39,6 +39,11 @@ pub struct AppState {
     pub categories: Vec<Category>,
     /// 当前风格预设索引（theme::PRESETS 的下标）
     pub palette_index: usize,
+    /// 当前这一帧要显示的主题配色：平时等于 palette_index 对应预设，
+    /// 主题切换的过渡期间是旧配色 → 新配色的混合色（所有面板都读它来画）。
+    pub palette_display: theme::Palette,
+    /// 主题切换过渡；None = 没有在过渡
+    pub palette_tween: Option<theme::PaletteTween>,
     /// 窗口不透明度 0.3~1.0
     pub opacity: f32,
     /// 光滑度（控件圆角半径）
@@ -93,6 +98,8 @@ pub struct AppState {
     pub emojis_filter: Option<BrowseKey>,
     /// 上次查询表情包用的搜索词
     pub emojis_keyword: String,
+    /// 网格入场动画代号：导入进新图后 +1，让网格播一次入场过渡（切分类靠 emojis_filter 变化检测）
+    pub grid_entry_epoch: u64,
     /// 导入小窗是否打开
     pub show_import_dialog: bool,
     /// 导出小窗是否打开
@@ -186,6 +193,8 @@ impl Default for AppState {
             batch_mode: false,
             categories: Vec::new(),
             palette_index: 0,
+            palette_display: theme::DARK,
+            palette_tween: None,
             opacity: 1.0,
             corner_radius: theme::RADIUS,
             edge_snap: true,
@@ -213,6 +222,7 @@ impl Default for AppState {
             grid: ui::grid::GridCache::default(),
             emojis_filter: None,
             emojis_keyword: String::new(),
+            grid_entry_epoch: 0,
             show_import_dialog: false,
             show_export_dialog: false,
             toast: None,
@@ -609,6 +619,7 @@ impl App {
             .map(|c| load_ui_settings(c))
             .unwrap_or_default();
         state.palette_index = saved_ui.palette.min(theme::PRESETS.len() - 1);
+        state.palette_display = *theme::preset(state.palette_index);
         state.opacity = saved_ui.opacity.clamp(0.3, 1.0);
         state.corner_radius = saved_ui.radius.clamp(0.0, 16.0);
         state.font_size = saved_ui.font_size.clamp(10.0, 24.0);
@@ -1063,6 +1074,9 @@ impl App {
 
         // 分类计数 + 网格都刷新
         self.reload_categories();
+        if summary.imported > 0 {
+            self.state.grid_entry_epoch = self.state.grid_entry_epoch.wrapping_add(1);
+        }
         self.reload_emojis();
     }
 
@@ -1163,6 +1177,9 @@ impl App {
                 }
                 self.toast(msg);
                 self.reload_categories();
+                if stats.imported > 0 {
+                    self.state.grid_entry_epoch = self.state.grid_entry_epoch.wrapping_add(1);
+                }
                 self.reload_emojis();
             }
             Err(err) => {
@@ -1802,19 +1819,54 @@ impl eframe::App for App {
         }
         // 样式（配色/圆角/字号）必须在画任何面板之前应用：
         // 否则会出现「有的面板已按新配色、有的还是旧配色」的混搭画面。
+        // 主题切换：检测 palette_index 变化 → 从当前屏幕显示色出发做一小段配色过渡
+        // （theme::THEME_FADE_SECS ≈ 0.28s）。过渡期间每帧把混合色写进 state.palette_display，
+        // 各面板读它绘制；并重建全局 Style（egui 自带控件也跟着渐变）。
+        let theme_now = ui.ctx().input(|i| i.time);
+        if let Some((shown_index, _, _)) = self.applied_style {
+            if shown_index != self.state.palette_index {
+                self.state.palette_tween = Some(theme::PaletteTween {
+                    from: self.state.palette_display,
+                    start: theme_now,
+                });
+            }
+        }
+        let mut palette_animating = false;
+        let mut palette_finished = false;
+        if let Some(tween) = self.state.palette_tween {
+            let raw = ((theme_now - tween.start) / theme::THEME_FADE_SECS) as f32;
+            if raw >= 1.0 {
+                self.state.palette_tween = None;
+                self.state.palette_display = *theme::preset(self.state.palette_index);
+                palette_finished = true;
+            } else {
+                let t = theme::ease_in_out(raw.clamp(0.0, 1.0));
+                self.state.palette_display = theme::mix_palette(
+                    &tween.from,
+                    theme::preset(self.state.palette_index),
+                    t,
+                );
+                palette_animating = true;
+            }
+        } else {
+            self.state.palette_display = *theme::preset(self.state.palette_index);
+        }
         let style_key = (
             self.state.palette_index,
             self.state.corner_radius,
             self.state.font_size,
         );
-        if self.applied_style != Some(style_key) {
+        if self.applied_style != Some(style_key) || palette_animating || palette_finished {
             theme::apply(
                 ui.ctx(),
-                theme::preset(self.state.palette_index),
+                &self.state.palette_display,
                 self.state.corner_radius,
                 self.state.font_size,
             );
             self.applied_style = Some(style_key);
+        }
+        if palette_animating {
+            ui.ctx().request_repaint();
         }
 
         // 第一次启动：把窗口摆到屏幕正中（只做一次，之后跟随用户拖动的位置）。
@@ -2162,7 +2214,7 @@ impl eframe::App for App {
         ui::toast::show(
             ui.ctx(),
             &mut self.state.toast,
-            theme::preset(self.state.palette_index),
+            &self.state.palette_display,
             self.state.corner_radius,
         );
 

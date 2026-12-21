@@ -95,7 +95,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) -> bool {
     if !state.show_note {
         return false;
     }
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
     let mut changed = false;
     let mut open = true;
@@ -579,7 +580,8 @@ fn delete_confirm(
 
 /// 便签页面（主区整页）：左侧便签列表，右侧编辑区；主区很窄时改为上下堆叠。
 pub fn show_page(ui: &mut egui::Ui, state: &mut AppState) -> Option<NoteAction> {
-    let p = theme::preset(state.palette_index);
+    let p_owned = state.palette_display;
+    let p = &p_owned;
     let radius = state.corner_radius.round().clamp(0.0, 24.0) as u8;
     let mut action = None;
     let total_w = ui.available_width();
