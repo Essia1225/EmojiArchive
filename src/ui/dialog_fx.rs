@@ -23,14 +23,14 @@ pub struct DialogFx {
 
 impl DialogFx {
     /// 该窗口这一帧的线性入场进度（0..1）。第一次调用记为打开时刻；
-    /// 走满后移除记录（所以关掉再开一定从头播）。
+    /// 走满后记录**保留**（进度固定为 1）；关掉时由调用方 `forget` 清掉，
+    /// 下次打开才会重新从 0 播。⚠ 不要在这里走满就移除记录：
+    /// 窗口还开着时下一帧会被当成刚打开，进度从 0 重播 → 文字无限闪烁。
     pub fn progress(&mut self, ctx: &egui::Context, key: &'static str) -> f32 {
         let now = ctx.input(|i| i.time);
         let start = *self.opened_at.entry(key).or_insert(now);
         let raw = ((now - start) / OPEN_SECS as f64).clamp(0.0, 1.0) as f32;
-        if raw >= 1.0 {
-            self.opened_at.remove(key);
-        } else {
+        if raw < 1.0 {
             ctx.request_repaint();
         }
         raw
@@ -95,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn dialog_fx_starts_fresh_after_forget_and_expires_after_open_secs() {
+    fn dialog_fx_stays_finished_and_starts_fresh_after_forget() {
         let ctx = egui::Context::default();
         let mut fx = DialogFx::default();
         ctx.input_mut(|i| i.time = 10.0);
@@ -105,16 +105,19 @@ mod tests {
         assert!((half - 0.5).abs() < 0.01, "half={half}");
         // 另一个窗口 key 各自独立从 0 开始
         assert_eq!(fx.progress(&ctx, "import"), 0.0);
-        // 走满后进度固定为 1 且记录移除
+        // 走满后必须保持 1：记录不能收掉，否则窗口还开着时下一帧会被当成刚打开 →
+        // 进度 0→1→0 无限重播（所有对话框文字持续闪烁，2026-12-22 用户实测踩到）
         ctx.input_mut(|i| i.time = 20.0);
         assert_eq!(fx.progress(&ctx, "delete"), 1.0);
-        assert!(fx.opened_at.is_empty() || !fx.opened_at.contains_key("delete"));
-        // 动画中途关闭：forget 后同一时刻再开从头播（不会停在半截透明度）
-        ctx.input_mut(|i| i.time = 21.0);
-        assert_eq!(fx.progress(&ctx, "rename"), 0.0);
-        fx.forget("rename");
-        assert_eq!(fx.progress(&ctx, "rename"), 0.0);
-        ctx.input_mut(|i| i.time = 21.0 + OPEN_SECS as f64 * 0.5);
-        assert!(fx.progress(&ctx, "rename") < 0.6);
+        assert_eq!(fx.progress(&ctx, "delete"), 1.0);
+        ctx.input_mut(|i| i.time = 25.0);
+        assert_eq!(fx.progress(&ctx, "delete"), 1.0);
+        // 关闭后调用方 forget：同一时刻再开从头播（不会停在半截透明度）
+        fx.forget("delete");
+        assert_eq!(fx.progress(&ctx, "delete"), 0.0);
+        fx.forget("delete");
+        assert_eq!(fx.progress(&ctx, "delete"), 0.0);
+        ctx.input_mut(|i| i.time = 25.0 + OPEN_SECS as f64 * 0.5);
+        assert!((fx.progress(&ctx, "delete") - 0.5).abs() < 0.01);
     }
 }
