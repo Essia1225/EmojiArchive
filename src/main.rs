@@ -129,6 +129,9 @@ pub struct AppState {
     /// 批量框选：起点与当前框
     pub batch_box_start: Option<egui::Pos2>,
     pub batch_box_rect: Option<egui::Rect>,
+    /// 批量操作条展开进度（0 收起 / 1 完全展开）与最近测得的自然高度（px）
+    pub batch_bar_progress: f32,
+    pub batch_bar_full_h: f32,
     /// 搜索缓存（名称 → 拼音全拼/首字母，避免重复转换）
     pub search_cache: core::search::SearchCache,
     /// 设置里点了「更改数据目录」，由 App 层打开原生文件夹对话框
@@ -238,6 +241,8 @@ impl Default for AppState {
             sort_drag_group: Vec::new(),
             batch_box_start: None,
             batch_box_rect: None,
+            batch_bar_progress: 0.0,
+            batch_bar_full_h: 0.0,
             search_cache: core::search::SearchCache::default(),
             change_data_dir_requested: false,
             total_count: 0,

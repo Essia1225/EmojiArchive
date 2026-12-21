@@ -108,6 +108,26 @@ impl SpringPos {
     }
 }
 
+/// 把 0..1 的线性进度朝目标推进一步（走完全程需 `duration_secs` 秒），返回是否还在动。
+/// 目标中途反转时从当前进度继续，不会跳回 0 或 1。
+pub fn approach_progress(current: &mut f32, target: f32, dt: f32, duration_secs: f32) -> bool {
+    if dt.is_finite() && dt > 0.0 && duration_secs > 0.0 {
+        let step = dt / duration_secs;
+        if *current < target {
+            *current = (*current + step).min(target);
+        } else if *current > target {
+            *current = (*current - step).max(target);
+        }
+    }
+    (*current - target).abs() > 1e-4
+}
+
+/// 0..1 线性进度 → 两端平滑的 S 曲线（淡入淡出不生硬、不过冲）。
+pub fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

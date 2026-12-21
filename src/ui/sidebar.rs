@@ -302,6 +302,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<Vec<i64>> {
                                 .unwrap_or(false);
                         theme::paint_list_item(
                             ui,
+                            ui.scope_id().with(("sidebar_cat_row_anim", category.id)),
                             draw_rect,
                             &category.name,
                             Some(category.count),

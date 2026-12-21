@@ -178,32 +178,43 @@ pub fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// 两色按存储的 RGBA 原值线性混合（t=0 取 a，t=1 取 b；含 alpha）。
+/// egui 的 Color32 是预乘 alpha，直接混合通道即可正确淡入淡出（透明色也能混）。
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |p: u8, q: u8| (p as f32 + (q as f32 - p as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        m(a.r(), b.r()),
+        m(a.g(), b.g()),
+        m(a.b(), b.b()),
+        m(a.a(), b.a()),
+    )
+}
+
+/// 两个阴影逐项混合：偏移 / 模糊 / 扩散取整，颜色同步混合。
+pub fn mix_shadow(a: egui::Shadow, b: egui::Shadow, t: f32) -> egui::Shadow {
+    let t = t.clamp(0.0, 1.0);
+    let mix_f = |x: f32, y: f32| x + (y - x) * t;
+    egui::Shadow {
+        offset: [
+            mix_f(a.offset[0] as f32, b.offset[0] as f32).round() as i8,
+            mix_f(a.offset[1] as f32, b.offset[1] as f32).round() as i8,
+        ],
+        blur: mix_f(a.blur as f32, b.blur as f32).round() as u8,
+        spread: mix_f(a.spread as f32, b.spread as f32).round() as u8,
+        color: mix_color(a.color, b.color, t),
+    }
+}
+
 /// 两套配色逐字段线性混合（t=0 取 a，t=1 取 b）。
 ///
-/// - 所有颜色按存储的 RGBA 原值混合（Color32 是预乘 alpha，直接混合通道即可正确渐变 alpha）；
-/// - 阴影的偏移 / 模糊 / 扩散取整、颜色同步混合；
+/// - 所有颜色走 `mix_color`（含 alpha）；
+/// - 阴影走 `mix_shadow`（偏移 / 模糊 / 扩散取整、颜色同步）；
 /// - `card_hover_tint` 等数值字段也一起插值，保证主题过渡时不会有一项「跳一下」。
 pub fn mix_palette(a: &Palette, b: &Palette, t: f32) -> Palette {
     let t = t.clamp(0.0, 1.0);
     let mix_f = |x: f32, y: f32| x + (y - x) * t;
-    let col = |x: Color32, y: Color32| {
-        let m = |p: u8, q: u8| (p as f32 + (q as f32 - p as f32) * t).round() as u8;
-        Color32::from_rgba_premultiplied(
-            m(x.r(), y.r()),
-            m(x.g(), y.g()),
-            m(x.b(), y.b()),
-            m(x.a(), y.a()),
-        )
-    };
-    let shadow = |x: egui::Shadow, y: egui::Shadow| egui::Shadow {
-        offset: [
-            mix_f(x.offset[0] as f32, y.offset[0] as f32).round() as i8,
-            mix_f(x.offset[1] as f32, y.offset[1] as f32).round() as i8,
-        ],
-        blur: mix_f(x.blur as f32, y.blur as f32).round() as u8,
-        spread: mix_f(x.spread as f32, y.spread as f32).round() as u8,
-        color: col(x.color, y.color),
-    };
+    let col = |x: Color32, y: Color32| mix_color(x, y, t);
     Palette {
         name: if t < 0.5 { a.name } else { b.name },
         bg_base: col(a.bg_base, b.bg_base),
@@ -226,8 +237,8 @@ pub fn mix_palette(a: &Palette, b: &Palette, t: f32) -> Palette {
         card_hover_tint: mix_f(a.card_hover_tint, b.card_hover_tint),
         card_border: col(a.card_border, b.card_border),
         card_border_hover: col(a.card_border_hover, b.card_border_hover),
-        card_shadow: shadow(a.card_shadow, b.card_shadow),
-        card_shadow_hover: shadow(a.card_shadow_hover, b.card_shadow_hover),
+        card_shadow: mix_shadow(a.card_shadow, b.card_shadow, t),
+        card_shadow_hover: mix_shadow(a.card_shadow_hover, b.card_shadow_hover, t),
     }
 }
 
@@ -328,6 +339,12 @@ pub fn apply(ctx: &egui::Context, p: &Palette, radius: f32, font_size: f32) {
     ctx.set_theme(egui::Theme::Dark);
 }
 
+/// 悬停 / 按压淡入用的快速缓出。
+fn ease_out_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
 /// 自绘胶囊按钮：完全控制悬停/选中背景，避免 egui 0.37 Atom 体系的默认边框。
 ///
 /// - `selected`：选中态（实色蓝灰）
@@ -340,20 +357,12 @@ pub fn pill_button(
     p: &Palette,
 ) -> egui::Response {
     let font = egui::FontId::proportional(14.0);
-    let base_color = if !enabled {
-        p.text_weak
-    } else if selected {
-        p.text_primary
-    } else {
-        // 未选中也用偏亮的次级文字，避免整体发灰
-        p.text_secondary
-    };
-
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, base_color);
     let padding = egui::vec2(10.0, 5.0);
-    let size = galley.size() + padding * 2.0;
+    let size = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.text_secondary)
+        .size()
+        + padding * 2.0;
 
     let sense = if enabled {
         egui::Sense::click()
@@ -362,21 +371,46 @@ pub fn pill_button(
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
+    // 悬停 / 选中 / 按压都按时长过渡（egui 动画管理器负责续帧）
     let hovered = enabled && response.hovered();
-    let fill = if !enabled {
-        Color32::TRANSPARENT
-    } else if selected {
-        p.bg_selected
-    } else if hovered {
-        p.bg_hover
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_k = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("hover"),
+        hovered && !selected,
+        0.12,
+        ease_out_quad,
+    );
+    let selected_k = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("selected"),
+        enabled && selected,
+        0.14,
+        ease_out_quad,
+    );
+    let press_k = ui.ctx().animate_bool_with_time_and_easing(
+        response.id.with("press"),
+        pressed,
+        0.08,
+        ease_out_quad,
+    );
+    let mut fill = Color32::TRANSPARENT;
+    fill = mix_color(fill, p.bg_hover, hover_k);
+    fill = mix_color(fill, p.bg_selected, selected_k);
+    let text_k = selected_k.max(hover_k);
+    // 未选中也用偏亮的次级文字，避免整体发灰；悬停/选中时渐亮到主文字色
+    let base_color = if !enabled {
+        p.text_weak
     } else {
-        Color32::TRANSPARENT
+        mix_color(p.text_secondary, p.text_primary, text_k)
     };
 
     let painter = ui.painter();
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, 6.0, fill);
+    if fill.a() > 0 {
+        // 按压时底色胶囊轻微收缩（文字不缩，避免文字发糊 / 抖动）
+        let scale = 1.0 - 0.04 * press_k;
+        let fill_rect = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+        painter.rect_filled(fill_rect, 6.0, fill);
     }
+    let galley = painter.layout_no_wrap(label.to_owned(), font, base_color);
     painter.galley(rect.center() - galley.size() / 2.0, galley, base_color);
 
     response
@@ -430,6 +464,7 @@ pub fn list_item(
 
     paint_list_item(
         ui,
+        response.id,
         rect,
         label,
         count,
@@ -449,6 +484,7 @@ pub fn list_item(
 #[allow(clippy::too_many_arguments)]
 pub fn paint_list_item(
     ui: &mut egui::Ui,
+    anim_id: egui::Id,
     rect: egui::Rect,
     label: &str,
     count: Option<i64>,
@@ -460,38 +496,50 @@ pub fn paint_list_item(
 ) {
     // 拖拽时 hovered 可能被拖动的源控件抢走，用指针位置直接判断
     let drop_hover = dragging && contains_pointer;
-    let fill = if selected {
-        p.bg_selected
-    } else if drop_hover {
-        // 拖放目标：介于悬停与选中之间的底色，和「当前选中」区分
-        blend(p.bg_hover, p.bg_selected, 0.5)
-    } else if hovered {
-        p.bg_hover
-    } else {
-        Color32::TRANSPARENT
-    };
+    let ctx = ui.ctx();
+    // 选中 / 投放目标 / 悬停 三种底色分别按时长过渡，自由叠加互不跳变
+    let sel_k = ctx.animate_bool_with_time_and_easing(
+        anim_id.with("sel"),
+        selected,
+        0.14,
+        ease_out_quad,
+    );
+    let drop_k = ctx.animate_bool_with_time_and_easing(
+        anim_id.with("drop"),
+        drop_hover,
+        0.12,
+        ease_out_quad,
+    );
+    let hover_k = ctx.animate_bool_with_time_and_easing(
+        anim_id.with("hover"),
+        hovered && !selected && !drop_hover,
+        0.12,
+        ease_out_quad,
+    );
+    let active_k = sel_k.max(drop_k).max(hover_k);
+    let mut fill = Color32::TRANSPARENT;
+    fill = mix_color(fill, p.bg_hover, hover_k);
+    // 拖放目标：介于悬停与选中之间的底色，和「当前选中」区分
+    fill = mix_color(fill, blend(p.bg_hover, p.bg_selected, 0.5), drop_k);
+    fill = mix_color(fill, p.bg_selected, sel_k);
 
     let painter = ui.painter();
-    if fill != Color32::TRANSPARENT {
+    if fill.a() > 0 {
         painter.rect_filled(rect, 6.0, fill);
     }
 
     // 拖放目标额外描一圈强调色，扫一眼就知道松手会落到这行
-    if drop_hover {
+    if drop_k > 0.002 {
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0, p.accent),
+            egui::Stroke::new(1.0, mix_color(Color32::TRANSPARENT, p.accent, drop_k)),
             egui::StrokeKind::Inside,
         );
     }
 
     let font = egui::FontId::proportional(14.0);
-    let text_color = if selected || hovered || drop_hover {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
+    let text_color = mix_color(p.text_secondary, p.text_primary, active_k);
     // 名字过长时截断：窄侧栏下不能压到右边的计数
     let count_space = if count.is_some() { 46.0 } else { 0.0 };
     let label_width = (rect.width() - 10.0 - count_space).max(16.0);

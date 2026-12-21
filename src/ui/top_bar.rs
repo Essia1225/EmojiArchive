@@ -76,7 +76,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
             if !compact {
                 if state.sort_mode && state.batch_mode {
                     ui.label(
-                        egui::RichText::new("排序 + 批量（点击勾选 / 拖动框选，拖动已选卡片批量换位）")
+                        egui::RichText::new("排序 + 批量")
                             .color(p.accent)
                             .strong(),
                     );
@@ -88,7 +88,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Option<TopBarAction> {
                     );
                 } else if state.batch_mode {
                     ui.label(
-                        egui::RichText::new("批量模式（点击勾选 / 拖动框选切换）")
+                        egui::RichText::new("批量模式")
                             .color(p.accent)
                             .strong(),
                     );

@@ -14,7 +14,7 @@ use egui::{Color32, Rect, Sense};
 
 use crate::core::db::Emoji;
 use crate::core::file_manager;
-use crate::ui::motion::{Spring, SpringParams, SpringPos};
+use crate::ui::motion::{approach_progress, smoothstep, Spring, SpringParams, SpringPos};
 use crate::ui::rename_dialog::RenameDialog;
 use crate::ui::sidebar::DropTarget;
 use crate::{theme, AppState};
@@ -29,6 +29,19 @@ const HOVER_DELAY: f64 = 0.12;
 const TEXTURE_BUDGET: usize = 6;
 /// 悬停时卡片放大比例（整卡等比放大，带过渡动画）
 const HOVER_SCALE: f32 = 1.04;
+/// 鼠标按住卡片时的轻微下压比例（松开后由回弹弹簧回到悬停比例）
+const PRESS_SCALE: f32 = 0.98;
+/// 悬停底色 / 描边 / 阴影 / 名称色的淡入淡出时长（秒）
+const HOVER_FADE_IN: f32 = 0.14;
+const HOVER_FADE_OUT: f32 = 0.12;
+/// 拖起预览的弹簧放大目标（轻轻抬升一点）
+const DRAG_LIFT_SCALE: f32 = 1.03;
+const DRAG_LIFT_SPRING: SpringParams = SpringParams {
+    omega: 34.0,
+    zeta: 0.48,
+    eps: 0.0005,
+    speed_eps: 0.02,
+};
 /// 悬停进入：欠阻尼弹簧，约 1.050 的小幅过冲后回落到 1.04
 const HOVER_IN: SpringParams = SpringParams {
     omega: 34.0,
@@ -210,6 +223,11 @@ pub struct GridCache {
     sort_drag_slot: Option<usize>,
     /// 悬停放大动画的弹簧状态（id -> 比例 + 速度，时基推进，向 HOVER_SCALE 或 1.0 过渡）
     hover_springs: HashMap<i64, Spring>,
+    /// 悬停过渡进度（id -> 0..1）：驱动底色、描边、阴影、名称色，和缩放弹簧分开
+    /// （排序模式不缩放，但仍保留悬停提示）
+    hover_fades: HashMap<i64, f32>,
+    /// 拖起预览的抬升弹簧（None = 当前没有拖动预览）
+    drag_lift: Option<Spring>,
     /// 批量模式勾选过渡（id -> 淡入淡出进度 + 角标弹簧）
     select_anims: HashMap<i64, SelectAnim>,
     /// 框选拖动中的预选权重（id -> 0..1；只在框选期间有值）
@@ -230,6 +248,7 @@ impl GridCache {
         self.name_cache.retain(|id, _| ids.contains(id));
         self.sort_positions.retain(|id, _| ids.contains(id));
         self.hover_springs.retain(|id, _| ids.contains(id));
+        self.hover_fades.retain(|id, _| ids.contains(id));
         self.select_anims.retain(|id, _| ids.contains(id));
         self.box_preview.retain(|id, _| ids.contains(id));
         if let Some(hover) = self.hover_id {
@@ -247,26 +266,6 @@ fn entry_motion(elapsed: f64, rank: usize) -> (f32, f32) {
     let t = ((elapsed - delay) / ENTRY_DURATION as f64).clamp(0.0, 1.0) as f32;
     let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
     (eased, (1.0 - eased) * ENTRY_RISE)
-}
-
-/// 把 0..1 的线性进度朝目标推进一步（走完全程需 `duration_secs` 秒），返回是否还在动。
-/// 目标中途反转时从当前进度继续，不会跳回 0 或 1。
-fn approach_progress(current: &mut f32, target: f32, dt: f32, duration_secs: f32) -> bool {
-    if dt.is_finite() && dt > 0.0 && duration_secs > 0.0 {
-        let step = dt / duration_secs;
-        if *current < target {
-            *current = (*current + step).min(target);
-        } else if *current > target {
-            *current = (*current - step).max(target);
-        }
-    }
-    (*current - target).abs() > 1e-4
-}
-
-/// 0..1 线性进度 → 两端平滑的 S 曲线（淡入淡出不生硬、不过冲）。
-fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// 给不透明颜色套一个 0..255 的透明度（egui 的 Color32 是预乘 alpha，统一走 unmultiplied 构造）。
@@ -840,6 +839,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 }
 
                 let hovered_this = grid.hover_id == Some(e.id);
+                let pressed_this = !sort_mode && resp.is_pointer_button_down_on();
 
                 // 排序拖动中：用平滑动画位置绘制（交互仍绑定原布局的 rect）
                 let base_rect = if sort_mode {
@@ -851,8 +851,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                     rect
                 };
 
-                // 悬停放大：时基弹簧，进入轻微过冲后回落，移开临界阻尼收回（排序拖动时不缩放）
-                let target_scale = if hovered_this && !sort_mode {
+                // 悬停放大 / 按压回弹：时基弹簧，进入轻微过冲后回落，移开临界阻尼收回
+                // （排序拖动时不缩放；按住时先压到 0.98，松开后弹回悬停比例）
+                let target_scale = if sort_mode {
+                    1.0
+                } else if pressed_this {
+                    PRESS_SCALE
+                } else if hovered_this {
                     HOVER_SCALE
                 } else {
                     1.0
@@ -867,6 +872,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         hover_animating = true;
                     }
                     spring.value
+                };
+                // 悬停色 / 描边 / 阴影 / 名称文字色的过渡进度（和缩放弹簧分开）
+                let hover_k = {
+                    let fade = grid.hover_fades.entry(e.id).or_insert(0.0);
+                    let target = if hovered_this { 1.0 } else { 0.0 };
+                    let dur = if target > 0.5 {
+                        HOVER_FADE_IN
+                    } else {
+                        HOVER_FADE_OUT
+                    };
+                    if approach_progress(fade, target, dt, dur) {
+                        hover_animating = true;
+                    }
+                    smoothstep(*fade)
                 };
                 // 网格入场：按可见区内的先后顺序错开，淡入 + 从下方 8px 处上移回位（ease-out）。
                 let (entry_alpha, entry_dy) = match entry_start {
@@ -885,20 +904,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 card_painter.set_opacity(entry_alpha);
                 let painter = card_painter;
 
-                // 卡片背景：悬停时混入一点强调色
-                let bg = if hovered_this {
-                    theme::blend(p.card_bg, p.accent, p.card_hover_tint)
+                // 卡片背景：悬停时混入一点强调色（随 hover_k 渐入渐出）
+                let bg = if hover_k > 0.0 {
+                    theme::blend(p.card_bg, p.accent, p.card_hover_tint * hover_k)
                 } else {
                     p.card_bg
                 };
                 // 浅色层次：先画阴影再画卡片；深色 / 樱花的 token 是 Shadow::NONE，
                 // 不产生任何绘制（与之前完全一致）。只给完整落在可视区内的卡片画，
                 // 避免滚动时半个卡片的阴影从滚动区上方漏出来。
-                let shadow = if hovered_this {
-                    p.card_shadow_hover
-                } else {
-                    p.card_shadow
-                };
+                let shadow = theme::mix_shadow(p.card_shadow, p.card_shadow_hover, hover_k);
                 if shadow.color.a() > 0
                     && content_clip.map_or(true, |clip| clip.contains_rect(base_rect))
                 {
@@ -909,11 +924,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 }
                 painter.rect_filled(render_rect, radius, bg);
                 // 常驻 / 悬停描边（只描 1px，选中时的 2px 强调色描边仍由下面覆盖）
-                let border = if hovered_this {
-                    p.card_border_hover
-                } else {
-                    p.card_border
-                };
+                let border = theme::mix_color(p.card_border, p.card_border_hover, hover_k);
                 if border.a() > 0 {
                     painter.rect_stroke(
                         render_rect,
@@ -964,11 +975,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         egui::Align2::CENTER_TOP,
                         name,
                         egui::FontId::proportional(12.0 * scale_now),
-                        if hovered_this {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        },
+                        theme::mix_color(p.text_secondary, p.text_primary, hover_k),
                     );
                 }
 
@@ -1337,7 +1344,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                         grid.atlas.get(&ctx, id, &data_dir.join(rel))
                     });
                     if let Some(thumb) = preview_thumb {
-                        let size = img_side + 12.0;
+                        // 拿起预览轻轻放大一点（时基弹簧，带一点回弹），给出「被拎起来」的手感
+                        let lift = {
+                            let spring = grid
+                                .drag_lift
+                                .get_or_insert_with(|| Spring::new(1.0));
+                            if spring.step(DRAG_LIFT_SCALE, dt, DRAG_LIFT_SPRING) {
+                                ctx.request_repaint();
+                            }
+                            spring.value
+                        };
+                        let size = (img_side + 12.0) * lift;
                         let layer = egui::LayerId::new(
                             egui::Order::Tooltip,
                             egui::Id::unique("grid_drag_preview"),
@@ -1347,6 +1364,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             pos - *grab_offset,
                             egui::vec2(size, size),
                         );
+                        // 抬升阴影：浅色主题生效（悬停档阴影），深色 / 樱花为 NONE 自动跳过
+                        if p.card_shadow_hover.color.a() > 0 {
+                            painter.add(p.card_shadow_hover.as_shape(card, radius));
+                        }
                         painter.rect_filled(
                             card,
                             radius,
@@ -1358,13 +1379,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                             ),
                         );
                         let img = Rect::from_min_size(
-                            card.min + egui::vec2(6.0, 6.0),
-                            egui::vec2(img_side, img_side),
+                            card.min + egui::vec2(6.0 * lift, 6.0 * lift),
+                            egui::vec2(img_side * lift, img_side * lift),
                         );
                         // 拖动预览半透明（约 5 成不透明），避免完全盖住经过的分类行
                         draw_thumb(&painter, img, &thumb, egui::Color32::from_white_alpha(130));
                     }
                 }
+            } else {
+                // 松手后清掉抬升弹簧，下次拿起重新从 1.0 弹起
+                grid.drag_lift = None;
             }
 
             // 拖动中：指针旁提示松手会落到哪里（分类名 / 复制），并持续重绘
