@@ -2065,10 +2065,25 @@ impl eframe::App for App {
                     if let Some(conn) = &self.conn {
                         let _ = db::mark_emoji_used(conn, id);
                     }
-                    if cursor_outside_window(ui.ctx()) {
+                    let outside = cursor_outside_window(ui.ctx());
+                    let diag = self.state.data_dir.join("paste_diag.log");
+                    crate::core::paste::append_diag(
+                        &diag,
+                        &format!(
+                            "[copy] id={id} ok=true cursor_outside={outside} -> {}",
+                            if outside {
+                                "spawn auto-paste"
+                            } else {
+                                "no auto-paste"
+                            }
+                        ),
+                    );
+                    if outside {
                         // 拖出窗口松手：后台尝试粘贴到鼠标下的应用，避免阻塞 UI 渲染
-                        std::thread::spawn(|| {
-                            if let Err(err) = crate::core::paste::paste_to_window_under_cursor() {
+                        std::thread::spawn(move || {
+                            if let Err(err) =
+                                crate::core::paste::paste_to_window_under_cursor(&diag)
+                            {
                                 eprintln!("[paste] {err}");
                             }
                         });
