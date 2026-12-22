@@ -1561,61 +1561,95 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
                 }
             }
 
-            // 拖动中：在 Tooltip 层画被拖卡片（半透明背景 + 半透明缩略图），随指针移动。
-            // 顶层绘制才能盖住左侧分类栏；半透明才看得清下面的分类行/其他卡片。
+            // 拖动中：主窗口内用 egui Tooltip 层画被拖卡片（半透明背景 + 缩略图），随指针移动。
+            // 光标出了主窗口后 egui 的预览会被窗口边界裁掉 / 被别的窗口挡住 —— 此时改用独立的
+            // 置顶、鼠标穿透的 layered 小浮窗（core::drag_preview）显示同一张预览，跨窗口也能看见。
             let preview_id = drag.as_ref().map(|d| d.id);
             if let Some(id) = preview_id {
-                if let Some(pos) = pointer {
-                    let preview_thumb = emojis.iter().find(|e| e.id == id).and_then(|e| {
-                        let rel = e.thumb_path.as_deref().unwrap_or(&e.file_path);
-                        grid.atlas.get(&ctx, id, &data_dir.join(rel))
-                    });
-                    if let Some(thumb) = preview_thumb {
-                        // 拿起预览轻轻放大一点（时基弹簧，带一点回弹），给出「被拎起来」的手感
-                        let lift = {
-                            let spring = grid
-                                .drag_lift
-                                .get_or_insert_with(|| Spring::new(1.0));
-                            if spring.step(DRAG_LIFT_SCALE, dt, DRAG_LIFT_SPRING) {
-                                ctx.request_repaint();
-                            }
-                            spring.value
-                        };
-                        let size = (img_side + 12.0) * lift;
-                        let layer = egui::LayerId::new(
-                            egui::Order::Tooltip,
-                            egui::Id::unique("grid_drag_preview"),
-                        );
-                        let painter = ctx.layer_painter(layer);
-                        let card = Rect::from_center_size(
-                            pos - *grab_offset,
-                            egui::vec2(size, size),
-                        );
-                        // 抬升阴影：浅色主题生效（悬停档阴影），深色 / 樱花为 NONE 自动跳过
-                        if p.card_shadow_hover.color.a() > 0 {
-                            painter.add(p.card_shadow_hover.as_shape(card, radius));
+                let cursor_px = crate::core::drag_preview::cursor_pos_px();
+                let cursor_outside = crate::core::drag_preview::cursor_outside_window(&ctx);
+                // 窗口内照旧用 egui 指针；出窗后 egui 可能已 PointerGone，用系统光标兜底
+                let preview_pos = pointer.or_else(|| {
+                    let ppp = ctx.pixels_per_point();
+                    cursor_px.map(|(x, y)| egui::pos2(x as f32 / ppp, y as f32 / ppp))
+                });
+                if let Some(pos) = preview_pos {
+                    // 拿起预览轻轻放大一点（时基弹簧，带一点回弹），给出「被拎起来」的手感
+                    let lift = {
+                        let spring = grid
+                            .drag_lift
+                            .get_or_insert_with(|| Spring::new(1.0));
+                        if spring.step(DRAG_LIFT_SCALE, dt, DRAG_LIFT_SPRING) {
+                            ctx.request_repaint();
                         }
-                        painter.rect_filled(
-                            card,
-                            radius,
-                            egui::Color32::from_rgba_unmultiplied(
-                                p.card_bg.r(),
-                                p.card_bg.g(),
-                                p.card_bg.b(),
-                                120,
-                            ),
-                        );
-                        let img = Rect::from_min_size(
-                            card.min + egui::vec2(6.0 * lift, 6.0 * lift),
-                            egui::vec2(img_side * lift, img_side * lift),
-                        );
-                        // 拖动预览半透明（约 5 成不透明），避免完全盖住经过的分类行
-                        draw_thumb(&painter, img, &thumb, egui::Color32::from_white_alpha(130));
+                        spring.value
+                    };
+                    let ppp = ctx.pixels_per_point();
+                    let size = (img_side + 12.0) * lift;
+                    let dragged = emojis.iter().find(|e| e.id == id);
+                    if cursor_outside {
+                        // 出主窗口：切到置顶的 layered 小浮窗（卡片中心 = 系统光标 - 抓取偏移）
+                        if let (Some((cx, cy)), Some(e)) = (cursor_px, dragged) {
+                            let rel = e.thumb_path.as_deref().unwrap_or(&e.file_path);
+                            crate::core::drag_preview::show(
+                                &data_dir.join(rel),
+                                (
+                                    cx as f32 - grab_offset.x * ppp,
+                                    cy as f32 - grab_offset.y * ppp,
+                                ),
+                                size * ppp,
+                                img_side * lift * ppp,
+                                radius as f32 * ppp,
+                                p.card_bg,
+                            );
+                        } else {
+                            crate::core::drag_preview::hide();
+                        }
+                    } else {
+                        crate::core::drag_preview::hide();
+                        let preview_thumb = dragged.and_then(|e| {
+                            let rel = e.thumb_path.as_deref().unwrap_or(&e.file_path);
+                            grid.atlas.get(&ctx, id, &data_dir.join(rel))
+                        });
+                        if let Some(thumb) = preview_thumb {
+                            let layer = egui::LayerId::new(
+                                egui::Order::Tooltip,
+                                egui::Id::unique("grid_drag_preview"),
+                            );
+                            let painter = ctx.layer_painter(layer);
+                            let card = Rect::from_center_size(
+                                pos - *grab_offset,
+                                egui::vec2(size, size),
+                            );
+                            // 抬升阴影：浅色主题生效（悬停档阴影），深色 / 樱花为 NONE 自动跳过
+                            if p.card_shadow_hover.color.a() > 0 {
+                                painter.add(p.card_shadow_hover.as_shape(card, radius));
+                            }
+                            painter.rect_filled(
+                                card,
+                                radius,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    p.card_bg.r(),
+                                    p.card_bg.g(),
+                                    p.card_bg.b(),
+                                    120,
+                                ),
+                            );
+                            let img = Rect::from_min_size(
+                                card.min + egui::vec2(6.0 * lift, 6.0 * lift),
+                                egui::vec2(img_side * lift, img_side * lift),
+                            );
+                            // 拖动预览半透明（约 5 成不透明），避免完全盖住经过的分类行
+                            draw_thumb(&painter, img, &thumb, egui::Color32::from_white_alpha(130));
+                        }
                     }
+                } else {
+                    crate::core::drag_preview::hide();
                 }
             } else {
                 // 松手后清掉抬升弹簧，下次拿起重新从 1.0 弹起
                 grid.drag_lift = None;
+                crate::core::drag_preview::hide();
             }
 
             // 拖动中：指针旁提示松手会落到哪里（分类名 / 复制），并持续重绘

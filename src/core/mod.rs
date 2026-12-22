@@ -10,6 +10,8 @@
 pub mod clipboard;
 pub mod config;
 pub mod db;
+/// 跨窗口拖拽预览（置顶、鼠标穿透的 layered 小浮窗）
+pub mod drag_preview;
 pub mod export;
 pub mod fs_watch;
 pub mod file_manager;

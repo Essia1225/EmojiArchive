@@ -2065,7 +2065,7 @@ impl eframe::App for App {
                     if let Some(conn) = &self.conn {
                         let _ = db::mark_emoji_used(conn, id);
                     }
-                    let outside = cursor_outside_window(ui.ctx());
+                    let outside = crate::core::drag_preview::cursor_outside_window(ui.ctx());
                     let diag = self.state.data_dir.join("paste_diag.log");
                     crate::core::paste::append_diag(
                         &diag,
@@ -2248,22 +2248,6 @@ impl eframe::App for App {
         snap::set_enabled(self.state.edge_snap);
         apply_opacity(frame, self.state.opacity);
     }
-}
-
-/// 系统光标是否已离开窗口（按屏幕坐标直接比较，避免 egui 坐标系歧义）。
-///
-/// `viewport().inner_rect` 是窗口客户区在屏幕上的位置（points）；
-/// GetCursorPos 返回物理像素，除以 pixels_per_point 后可直接比较。
-fn cursor_outside_window(ctx: &egui::Context) -> bool {
-    let Some(rect) = ctx.input(|i| i.viewport().inner_rect) else {
-        return false;
-    };
-    let mut point = windows::Win32::Foundation::POINT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_err() {
-        return false;
-    }
-    let ppp = ctx.pixels_per_point();
-    !rect.contains(egui::pos2(point.x as f32 / ppp, point.y as f32 / ppp))
 }
 
 /// 去掉文件名里的 Windows 非法字符（备份文件名用分类名时）。
