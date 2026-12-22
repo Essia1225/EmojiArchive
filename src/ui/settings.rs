@@ -37,6 +37,10 @@ pub fn toggle(ctx: &egui::Context, state: &mut AppState) {
         state.settings_open_fresh = true;
         state.settings_need_show = true;
         state.settings_pending_show = 2;
+        // 每次打开设置重新扫描当前可见窗口，清掉上一次的提示
+        state.autopaste_candidates = None;
+        state.autopaste_pick = 0;
+        state.autopaste_notice = None;
     }
 }
 
@@ -450,6 +454,16 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
     };
     ui.label(egui::RichText::new(hint).size(11.0).color(hint_color));
 
+    // ---- 自动粘贴白名单 ----
+    ui.add_space(theme::SPACE_MD);
+    ui.separator();
+    ui.add_space(theme::SPACE_MD);
+    autopaste_section(ui, state, p, inner_w);
+
+    ui.add_space(theme::SPACE_MD);
+    ui.separator();
+    ui.add_space(theme::SPACE_MD);
+
     ui.horizontal_wrapped(|ui| {
         if ui.button("查看使用说明").clicked() {
             state.show_welcome = true;
@@ -505,4 +519,216 @@ fn contents(ui: &mut egui::Ui, state: &mut AppState, panel_w: f32) {
             .color(p.text_weak),
     );
     ui.add_space(theme::SPACE_MD);
+}
+
+/// 设置 → 自动粘贴白名单。文件 `autopaste_whitelist.txt`（exe 同级）是唯一数据源：
+/// 这里每帧重新读盘（手改后马上可见），每次操作也直接写回该文件。
+fn autopaste_section(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    p: &theme::Palette,
+    inner_w: f32,
+) {
+    use crate::core::autopaste;
+
+    let path = autopaste::autopaste_file();
+    let loaded = autopaste::load_rules();
+    let mut rules = loaded.rules;
+
+    ui.label(
+        egui::RichText::new("自动粘贴白名单")
+            .size(13.0)
+            .color(p.text_secondary),
+    );
+    ui.add_space(2.0);
+
+    // 打开设置（或首次显示）时重新检测当前可见的外部窗口；之后可用「刷新窗口列表」手动重扫。
+    if state.autopaste_candidates.is_none() {
+        state.autopaste_candidates = Some(autopaste::list_candidate_windows());
+        state.autopaste_pick = 0;
+    }
+
+    // ---- 模式：仅白名单 / 任意窗口 ----
+    let mut any = rules.allow_any;
+    let mut mode_changed = false;
+    ui.horizontal_wrapped(|ui| {
+        mode_changed |= ui.radio_value(&mut any, false, "仅白名单").changed();
+        mode_changed |= ui
+            .radio_value(&mut any, true, "任意窗口都粘贴")
+            .changed();
+    });
+    if mode_changed {
+        rules.allow_any = any;
+        state.autopaste_notice = Some(match autopaste::save_rules(&rules) {
+            Ok(()) => (
+                if any {
+                    "已切换：任意窗口松手都会自动粘贴".to_owned()
+                } else {
+                    "已切换：仅白名单里的窗口自动粘贴".to_owned()
+                },
+                false,
+            ),
+            Err(err) => (err, true),
+        });
+    }
+    ui.label(
+        egui::RichText::new(if rules.allow_any {
+            "当前任意窗口都会自动粘贴（本程序自己的窗口除外）"
+        } else {
+            "只有下面列出的窗口会自动粘贴，其它窗口只复制"
+        })
+        .size(11.0)
+        .color(p.text_weak),
+    );
+    ui.add_space(theme::SPACE_XS);
+
+    // ---- 白名单条目：备注 / exe · 窗口类名 + 移除 ----
+    let mut remove_idx = None;
+    if rules.rules.is_empty() {
+        ui.label(
+            egui::RichText::new("名单为空（仅白名单模式下不会自动粘贴）")
+                .size(11.0)
+                .color(p.text_weak),
+        );
+    } else {
+        for (i, rule) in rules.rules.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let name = if rule.note.trim().is_empty() {
+                    rule.exe.as_str()
+                } else {
+                    rule.note.trim()
+                };
+                ui.label(
+                    egui::RichText::new(name)
+                        .size(12.0)
+                        .color(p.text_primary),
+                );
+                let gap = (ui.available_width() - 44.0).max(0.0);
+                ui.add_space(gap);
+                if ui.small_button("移除").clicked() {
+                    remove_idx = Some(i);
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!("{} · {}", rule.exe, rule.class))
+                    .size(10.5)
+                    .color(p.text_weak),
+            );
+        }
+    }
+    if let Some(i) = remove_idx {
+        if rules.remove(i) {
+            state.autopaste_notice = Some(match autopaste::save_rules(&rules) {
+                Ok(()) => ("已移除，改动已写回白名单文件".to_owned(), false),
+                Err(err) => (err, true),
+            });
+        }
+    }
+
+    ui.add_space(theme::SPACE_XS);
+
+    // ---- 添加自定义窗口：从当前检测到的可见外部窗口里选 ----
+    let mut pick = state.autopaste_pick;
+    let mut refresh_clicked = false;
+    let mut add_clicked = false;
+    {
+        let candidates: &[autopaste::WindowCandidate] =
+            state.autopaste_candidates.as_deref().unwrap_or(&[]);
+        if candidates.is_empty() {
+            ui.label(
+                egui::RichText::new("没有检测到可添加的外部窗口；切到目标窗口后点刷新")
+                    .size(11.0)
+                    .color(p.text_weak),
+            );
+        } else {
+            if pick >= candidates.len() {
+                pick = 0;
+            }
+            egui::ComboBox::from_id_salt("autopaste_window_pick")
+                .selected_text(candidates[pick].display_label())
+                .width(inner_w - 8.0)
+                .show_ui(ui, |ui| {
+                    for (i, c) in candidates.iter().enumerate() {
+                        if ui.selectable_label(pick == i, c.display_label()).clicked() {
+                            pick = i;
+                        }
+                    }
+                });
+        }
+    }
+    state.autopaste_pick = pick;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("添加选中的窗口").clicked() {
+            add_clicked = true;
+        }
+        if ui.button("刷新窗口列表").clicked() {
+            refresh_clicked = true;
+        }
+    });
+    if refresh_clicked {
+        state.autopaste_candidates = Some(autopaste::list_candidate_windows());
+        state.autopaste_pick = 0;
+        state.autopaste_notice = Some(("已重新检测当前窗口".to_owned(), false));
+    } else if add_clicked {
+        let chosen = state
+            .autopaste_candidates
+            .as_ref()
+            .and_then(|list| list.get(state.autopaste_pick))
+            .cloned();
+        if let Some(c) = chosen {
+            let note = c.note();
+            if rules.add(&c.exe_name, &c.class, &note) {
+                state.autopaste_notice = Some(match autopaste::save_rules(&rules) {
+                    Ok(()) => (format!("已添加：{}（{}）", note, c.exe_name), false),
+                    Err(err) => (err, true),
+                });
+            } else {
+                state.autopaste_notice = Some((
+                    format!("「{}」已在白名单里，无需重复添加", note),
+                    false,
+                ));
+            }
+        }
+    }
+    if let Some((msg, is_err)) = &state.autopaste_notice {
+        ui.label(
+            egui::RichText::new(msg)
+                .size(11.0)
+                .color(if *is_err { p.danger } else { p.text_secondary }),
+        );
+    }
+    for warning in &loaded.warnings {
+        ui.label(egui::RichText::new(warning).size(10.5).color(p.danger));
+    }
+
+    // ---- 配置文件路径与快捷操作 ----
+    ui.add_space(theme::SPACE_XS);
+    ui.label(
+        egui::RichText::new("配置文件（可直接编辑，保存后立即生效）")
+            .size(11.0)
+            .color(p.text_weak),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(path.display().to_string())
+                .size(10.5)
+                .color(p.text_secondary),
+        )
+        .wrap(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("打开所在目录").clicked() {
+            state.autopaste_notice = Some(match crate::core::shell::open_folder(&path) {
+                Ok(()) => ("已打开白名单所在目录".to_owned(), false),
+                Err(err) => (err, true),
+            });
+        }
+        if ui.small_button("恢复默认名单").clicked() {
+            rules = autopaste::AutoPasteRules::builtin();
+            state.autopaste_notice = Some(match autopaste::save_rules(&rules) {
+                Ok(()) => ("已恢复默认：仅 QQ / 微信".to_owned(), false),
+                Err(err) => (err, true),
+            });
+        }
+    });
 }

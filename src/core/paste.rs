@@ -1,8 +1,13 @@
-//! 窗口外拖动后的自动粘贴：把鼠标下的窗口激活，再模拟 Ctrl+V。
+//! 拖到聊天窗口松手后的自动粘贴：激活目标窗口，再模拟 Ctrl+V。
 //!
 //! 前提是文件已经写进系统剪贴板（`clipboard::copy_as_hdrop`）。
 //! 原生 OLE 拖出在微信/QQ（Qt 目标）上会被拒收，所以改成「松手复制 + 自动粘贴」：
 //! 用户把卡片拖到聊天窗口上松手，程序把文件放进剪贴板并直接触发粘贴。
+//!
+//! 安全边界：是否自动粘贴由可编辑白名单决定（`core::autopaste`，exe 同级
+//! `autopaste_whitelist.txt`；默认仅 QQ / 微信，也可在设置里添加当前窗口或切到任意窗口模式）。
+//! 松手当帧由 `classify_cursor_target` 在恢复主窗口之前解析出目标句柄，粘贴线程只对
+//! 这个已确定的句柄操作（`paste_to_window`），不再重新查光标；未命中的窗口只复制不注入。
 //!
 //! 诊断日志（2026-12-22 加入）：每次尝试会把 目标/前台/焦点窗口、类名与进程、
 //! `SetForegroundWindow` 返回值、`SendInput` 注入数与 GetLastError 追加写到
@@ -20,6 +25,50 @@ pub fn append_diag(log_path: &std::path::Path, msg: &str) {
     {
         let _ = writeln!(f, "[{ts}] {msg}");
         let _ = f.flush();
+    }
+}
+
+/// 松手瞬间对「光标下窗口」的判定结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoPasteDecision {
+    /// 光标下是本程序的窗口（或取不到窗口）：只复制，不自动粘贴
+    OwnApp,
+    /// 别的应用的窗口，但没有命中当前自动粘贴规则：只复制，不注入按键
+    Unsupported { desc: String },
+    /// 命中规则（白名单条目，或任意窗口模式）：目标句柄已在松手当帧解析好，
+    /// 粘贴线程不再重新查光标
+    Supported {
+        hwnd: isize,
+        app: String,
+        desc: String,
+    },
+}
+
+impl AutoPasteDecision {
+    /// 光标下是不是别的应用的窗口（本程序窗口为 false）。
+    pub fn is_outside(&self) -> bool {
+        !matches!(self, Self::OwnApp)
+    }
+
+    /// 会被自动粘贴时返回 (目标句柄, 命中的备注/应用名)。
+    pub fn target(&self) -> Option<(isize, &str)> {
+        match self {
+            Self::Supported { hwnd, app, .. } => Some((*hwnd, app.as_str())),
+            _ => None,
+        }
+    }
+
+    /// 写进诊断日志的结论。
+    pub fn summary(&self) -> String {
+        match self {
+            Self::OwnApp => "no auto-paste".to_owned(),
+            Self::Unsupported { desc } => {
+                format!("no auto-paste (unsupported target: {desc})")
+            }
+            Self::Supported { app, desc, .. } => {
+                format!("spawn auto-paste ({app} target: {desc})")
+            }
+        }
     }
 }
 
@@ -47,24 +96,35 @@ mod imp {
         super::append_diag(log_path, msg);
     }
 
+    /// 窗口类名。
+    fn window_class(hwnd: HWND) -> String {
+        let mut class = [0u16; 256];
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
+        String::from_utf16_lossy(&class[..class_len.max(0) as usize])
+    }
+
+    /// 窗口标题。
+    fn window_title(hwnd: HWND) -> String {
+        let mut title = [0u16; 256];
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
+        String::from_utf16_lossy(&title[..title_len.max(0) as usize])
+    }
+
     /// 窗口的简短标识：句柄 / 类名 / 标题。
     fn brief(hwnd: HWND) -> String {
         if hwnd.is_invalid() {
             return "<null>".to_owned();
         }
-        let mut class = [0u16; 256];
-        let class_len = unsafe { GetClassNameW(hwnd, &mut class) };
-        let class = String::from_utf16_lossy(&class[..class_len.max(0) as usize]);
-        let mut title = [0u16; 256];
-        let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
-        let title = String::from_utf16_lossy(&title[..title_len.max(0) as usize]);
-        format!("0x{:X} class={class:?} title={title:?}", hwnd.0 as usize)
+        format!(
+            "0x{:X} class={:?} title={:?}",
+            hwnd.0 as usize,
+            window_class(hwnd),
+            window_title(hwnd)
+        )
     }
 
-    /// 窗口所属进程：pid / gui 线程 tid / exe 路径。
-    fn process_info(hwnd: HWND) -> String {
-        let mut pid = 0u32;
-        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    /// 进程的可执行文件路径（取不到为空串）。
+    fn process_exe(pid: u32) -> String {
         let mut exe = String::new();
         if pid != 0 {
             unsafe {
@@ -85,6 +145,14 @@ mod imp {
                 }
             }
         }
+        exe
+    }
+
+    /// 窗口所属进程：pid / gui 线程 tid / exe 路径。
+    fn process_info(hwnd: HWND) -> String {
+        let mut pid = 0u32;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let exe = process_exe(pid);
         format!("pid={pid} tid={tid} exe={exe}")
     }
 
@@ -123,7 +191,47 @@ mod imp {
         }
     }
 
-    /// 激活鼠标下的窗口并发送 Ctrl+V；所有诊断信息写进 `log_path`。
+    /// 松手当帧（主窗口仍在最底时）解析光标下的窗口并决定是否自动粘贴。
+    /// 命中白名单时把目标句柄一并带回，粘贴线程直接用这个句柄，不再重新查光标。
+    pub fn classify_cursor_target() -> super::AutoPasteDecision {
+        let Some(root) = crate::core::drag_yield::cursor_root_window() else {
+            return super::AutoPasteDecision::OwnApp;
+        };
+        let target = HWND(root as _);
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+        if pid == 0 || pid == std::process::id() {
+            return super::AutoPasteDecision::OwnApp;
+        }
+        let exe = process_exe(pid);
+        let class = window_class(target);
+        let rules = crate::core::autopaste::load_rules().rules;
+        let desc = describe(target);
+        match rules.matched_label(&exe, &class) {
+            Some(app) => super::AutoPasteDecision::Supported {
+                hwnd: root,
+                app,
+                desc,
+            },
+            None => super::AutoPasteDecision::Unsupported { desc },
+        }
+    }
+
+    /// 对松手时已解析好的目标窗口执行「激活 + Ctrl+V」；所有诊断信息写进 `log_path`。
+    pub fn paste_to_window(target: isize, log_path: &Path) -> Result<(), String> {
+        log_line(log_path, "===== paste attempt =====");
+        let hwnd = HWND(target as _);
+        if hwnd.is_invalid() {
+            log_line(log_path, "目标窗口句柄为空");
+            return Err("目标窗口句柄为空".to_owned());
+        }
+        log_line(log_path, &format!("target_window={}", describe(hwnd)));
+        paste_to_hwnd(hwnd, log_path)
+    }
+
+    /// 诊断/自测入口：按当前光标找窗口后直接粘贴（不套用自动粘贴白名单）。
+    /// 正常运行走 `paste_to_window(target, ...)` + `classify_cursor_target` 白名单。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn paste_to_window_under_cursor(log_path: &Path) -> Result<(), String> {
         log_line(log_path, "===== paste attempt =====");
         unsafe {
@@ -146,7 +254,13 @@ mod imp {
             if target != child {
                 log_line(log_path, &format!("root_window={}", describe(target)));
             }
+            paste_to_hwnd(target, log_path)
+        }
+    }
 
+    /// 激活已经确定的目标窗口并发送 Ctrl+V。
+    fn paste_to_hwnd(target: HWND, log_path: &Path) -> Result<(), String> {
+        unsafe {
             let before = GetForegroundWindow();
             log_line(log_path, &format!("foreground_before={}", describe(before)));
             log_line(log_path, &format!("focus_before={}", focus_info(target)));
@@ -271,7 +385,21 @@ mod imp {
 }
 
 #[cfg(windows)]
+pub use imp::{classify_cursor_target, paste_to_window};
+// 诊断自测入口：正常运行时不再调用（自动粘贴走 paste_to_window + 白名单）
+#[cfg(all(test, windows))]
+#[allow(unused_imports)]
 pub use imp::paste_to_window_under_cursor;
+
+#[cfg(not(windows))]
+pub fn classify_cursor_target() -> AutoPasteDecision {
+    AutoPasteDecision::OwnApp
+}
+
+#[cfg(not(windows))]
+pub fn paste_to_window(_target: isize, _log_path: &std::path::Path) -> Result<(), String> {
+    Err("自动粘贴仅在 Windows 上支持".to_owned())
+}
 
 #[cfg(not(windows))]
 pub fn paste_to_window_under_cursor(_log_path: &std::path::Path) -> Result<(), String> {

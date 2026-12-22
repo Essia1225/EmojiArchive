@@ -54,19 +54,6 @@ mod imp {
         }
     }
 
-    /// 系统光标是否已在主窗口客户区之外（与原先 main.rs 的 `cursor_outside_window` 同一判定：
-    /// `viewport().inner_rect` 是 points，GetCursorPos 是物理像素，除以 ppp 后比较）。
-    pub fn cursor_outside_window(ctx: &egui::Context) -> bool {
-        let Some(rect) = ctx.input(|i| i.viewport().inner_rect) else {
-            return false;
-        };
-        let Some((x, y)) = cursor_pos_px() else {
-            return false;
-        };
-        let ppp = ctx.pixels_per_point();
-        !rect.contains(egui::pos2(x as f32 / ppp, y as f32 / ppp))
-    }
-
     fn ensure_class() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| unsafe {
@@ -520,16 +507,11 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{cursor_outside_window, cursor_pos_px, hide, show};
+pub use imp::{cursor_pos_px, hide, show};
 
 #[cfg(not(windows))]
 pub fn cursor_pos_px() -> Option<(i32, i32)> {
     None
-}
-
-#[cfg(not(windows))]
-pub fn cursor_outside_window(_ctx: &eframe::egui::Context) -> bool {
-    false
 }
 
 /// 显示 / 更新跨窗口预览浮窗。参数均为物理像素；`bg` 是卡片底色。

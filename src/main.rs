@@ -182,6 +182,12 @@ pub struct AppState {
     pub main_rect: Option<egui::Rect>,
     /// 快捷键是否注册成功（None = 还没试过；Some(false) = 组合非法/被占用）
     pub hotkey_valid: Option<bool>,
+    /// 设置 → 自动粘贴白名单：检测到的可见外部窗口候选（None = 还没扫描，打开设置时重置）
+    pub autopaste_candidates: Option<Vec<crate::core::autopaste::WindowCandidate>>,
+    /// 设置 → 自动粘贴白名单：下拉框当前选中的候选下标
+    pub autopaste_pick: usize,
+    /// 设置 → 自动粘贴白名单：最近一次操作的提示（文字, 是否错误）
+    pub autopaste_notice: Option<(String, bool)>,
 }
 
 /// 一次「分类归属变更」之前的快照，用于 Ctrl+Z 撤销。
@@ -272,6 +278,9 @@ impl Default for AppState {
             settings_need_show: false,
             main_rect: None,
             hotkey_valid: None,
+            autopaste_candidates: None,
+            autopaste_pick: 0,
+            autopaste_notice: None,
         }
     }
 }
@@ -520,6 +529,8 @@ pub struct App {
     pub hotkey_ok: bool,
     /// 主窗口句柄（isize 存着，托盘清理/热键重注册要用）
     pub hwnd: Option<isize>,
+    /// 是否因为正在拖卡片而让位（主窗口沉到 z 序最底）；拖拽结束必须恢复
+    pub drag_yielded: bool,
     /// 用户从托盘菜单点了「退出」：下次关闭请求要真正退出，而不是收进托盘
     pub quit_requested: bool,
     /// 运行时文件监听事件缓冲（后台线程写入，UI 帧轮询）
@@ -574,6 +585,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // 首次启动生成颜文字配置文件（用户可编辑；写入失败忽略，仍用内置默认库）
         crate::core::config::ensure_kaomoji_file();
+        // exe 同级自动粘贴白名单：不存在时生成默认模板（仅 QQ / 微信），已存在不覆盖
+        crate::core::autopaste::ensure_rules_file();
 
         theme::apply(&cc.egui_ctx, theme::preset(0), theme::RADIUS, 14.0);
 
@@ -725,6 +738,7 @@ impl App {
             tray_ok: false,
             hotkey_ok: false,
             hwnd: None,
+            drag_yielded: false,
             quit_requested: false,
             fs_events,
         };
@@ -1770,6 +1784,34 @@ fn apply_opacity(frame: &eframe::Frame, opacity: f32) {
 #[cfg(not(windows))]
 fn apply_opacity(_frame: &eframe::Frame, _opacity: f32) {}
 
+impl App {
+    /// 拖拽让位：普通模式下刚超过拖动阈值（`state.drag` 由 grid::show 设置）时，
+    /// 把主窗口沉到 z 序最底；不移动、不改尺寸、不抢焦点，鼠标 capture 仍在主窗口上。
+    fn begin_drag_yield(&mut self) {
+        #[cfg(windows)]
+        if self.state.drag.is_some() && !self.drag_yielded {
+            if let Some(hwnd) = self.hwnd {
+                if crate::core::drag_yield::sink_main_window(hwnd) {
+                    self.drag_yielded = true;
+                }
+            }
+        }
+    }
+
+    /// 恢复因拖拽让位而沉底的主窗口（幂等）。必须在松手当帧解析完目标之后调用：
+    /// 恢复后主窗口回到 z 序前面，粘贴线程只用手上已解析好的目标句柄，不再查光标。
+    fn restore_drag_yield(&mut self) {
+        if !self.drag_yielded {
+            return;
+        }
+        self.drag_yielded = false;
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            crate::core::drag_yield::restore_main_window(hwnd, self.state.always_on_top);
+        }
+    }
+}
+
 impl eframe::App for App {
     /// 退出/自动保存时把还没落盘的界面设置立刻写掉，
     /// 避免「拖完滑块马上关窗口」丢掉最后一次改动。
@@ -2052,38 +2094,42 @@ impl eframe::App for App {
 
         // 主区：便签页面开启时画便签页面，否则画表情网格。
         // 网格：单击 / 拖动松手 = 复制到剪贴板；拖到侧栏分类行松手 = 加入分类 / 移出当前分类。
-        // 拖到窗口外松手时，除了复制，还会激活鼠标下的窗口并自动 Ctrl+V 粘贴。
+        // 松手在 QQ / 微信窗口上时，除了复制，还会激活该窗口并自动 Ctrl+V 粘贴；
+        // 其它窗口 / 桌面只复制，不注入按键。
         let grid_action = if self.state.show_note_page {
             ui::grid::GridAction::default()
         } else {
             ui::grid::show(ui, &mut self.state)
         };
+        // 拖拽让位：普通模式下刚超过拖动阈值就把主窗口沉底（同一帧生效）。
+        // 放在 grid::show 之后：state.drag 是本帧刚设置的；排序 / 批量拖动不走 state.drag。
+        self.begin_drag_yield();
         if let Some((id, path)) = grid_action.copy {
+            // 目标必须在恢复主窗口之前解析：此时主窗口仍在最底，WindowFromPoint 命中的才是
+            // 用户真正松手在其上的窗口。只认 QQ / 微信白名单；其余应用只复制、不注入按键。
+            let decision = crate::core::paste::classify_cursor_target();
+            // 目标已确定，恢复主窗口（幂等）。之后粘贴线程只用固定句柄激活目标：
+            // 非置顶时恢复的主窗口会被 SetForegroundWindow(目标) 带回后面；置顶时保持置顶。
+            self.restore_drag_yield();
             match crate::core::clipboard::copy_as_hdrop(&path) {
                 Ok(()) => {
                     // 记录「最近使用」，历史视图据此排序
                     if let Some(conn) = &self.conn {
                         let _ = db::mark_emoji_used(conn, id);
                     }
-                    let outside = crate::core::drag_preview::cursor_outside_window(ui.ctx());
+                    let outside = decision.is_outside();
                     let diag = self.state.data_dir.join("paste_diag.log");
                     crate::core::paste::append_diag(
                         &diag,
                         &format!(
                             "[copy] id={id} ok=true cursor_outside={outside} -> {}",
-                            if outside {
-                                "spawn auto-paste"
-                            } else {
-                                "no auto-paste"
-                            }
+                            decision.summary()
                         ),
                     );
-                    if outside {
-                        // 拖出窗口松手：后台尝试粘贴到鼠标下的应用，避免阻塞 UI 渲染
+                    if let Some((target, _app)) = decision.target() {
+                        // 松手在 QQ / 微信上：后台激活已解析好的目标窗口并 Ctrl+V，避免阻塞 UI
                         std::thread::spawn(move || {
-                            if let Err(err) =
-                                crate::core::paste::paste_to_window_under_cursor(&diag)
-                            {
+                            if let Err(err) = crate::core::paste::paste_to_window(target, &diag) {
                                 eprintln!("[paste] {err}");
                             }
                         });
@@ -2101,6 +2147,11 @@ impl eframe::App for App {
                     self.toast("复制失败".to_owned());
                 }
             }
+        }
+        // 拖拽已经结束但没走复制分支（落到分类行 / 取消 / 拖动中图片被外部删除等）：
+        // 同样必须把沉底的主窗口拉回来，避免它一直留在最底下。幂等。
+        if self.state.drag.is_none() {
+            self.restore_drag_yield();
         }
         // 右键「置顶 / 取消置顶」：改数据库后按新顺序刷新
         if let Some((id, pinned)) = grid_action.pin {

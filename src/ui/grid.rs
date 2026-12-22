@@ -1562,12 +1562,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> GridAction {
             }
 
             // 拖动中：主窗口内用 egui Tooltip 层画被拖卡片（半透明背景 + 缩略图），随指针移动。
-            // 光标出了主窗口后 egui 的预览会被窗口边界裁掉 / 被别的窗口挡住 —— 此时改用独立的
-            // 置顶、鼠标穿透的 layered 小浮窗（core::drag_preview）显示同一张预览，跨窗口也能看见。
+            // 光标下方已经不是本程序的窗口时（拖出主窗口，或拖拽让位后主窗口被别的窗口盖住），
+            // egui 的预览会被窗口边界裁掉 / 被别的窗口挡住 —— 改用独立的置顶、鼠标穿透的
+            // layered 小浮窗（core::drag_preview）显示同一张预览，跨窗口也能看见。
+            // 判定按「光标下根窗口属于哪个进程」，不能按主窗口矩形：让位后主窗口仍在原位置。
             let preview_id = drag.as_ref().map(|d| d.id);
             if let Some(id) = preview_id {
                 let cursor_px = crate::core::drag_preview::cursor_pos_px();
-                let cursor_outside = crate::core::drag_preview::cursor_outside_window(&ctx);
+                let cursor_outside = crate::core::drag_yield::cursor_over_foreign_window();
                 // 窗口内照旧用 egui 指针；出窗后 egui 可能已 PointerGone，用系统光标兜底
                 let preview_pos = pointer.or_else(|| {
                     let ppp = ctx.pixels_per_point();
